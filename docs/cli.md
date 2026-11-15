@@ -832,7 +832,7 @@ mw schema show devTool --json
 Both commands always emit JSON, including when `--json` is omitted. Successful
 stdout contains only one JSON object; stderr is empty. The list envelope is
 `{"schemaVersion":"1","schemas":[{"domain":"abbreviation-index","aliases":["abbreviationIndex"]},...]}`.
-It contains exactly ten descriptors in canonical-domain order:
+It contains exactly eleven descriptors in canonical-domain order:
 
 | Domain | Alias |
 | --- | --- |
@@ -844,6 +844,7 @@ It contains exactly ten descriptors in canonical-domain order:
 | programming-language | programmingLanguage |
 | recipe | none |
 | task | none |
+| ticket | none |
 | vocabulary-index | vocabularyIndex |
 | writing-character | writingCharacter |
 
@@ -876,6 +877,93 @@ does not enforce nested field types/object shapes or all naming/allowed-field
 rules. Existing code-block parsing behavior is unchanged.
 
 See [projections.md](projections.md) for the domain/projection model and future direction.
+
+### Ticket notes
+
+`ticket` is a first-class embedded schema for cross-app planning, not a replacement
+for the `task` dashboard workflow. Keep one Markdown note per ticket. Its `id` must
+remain immutable and globally unique across notes. `ARC-0001` is a recommended
+convention, not a restricted ID format.
+
+Required metadata is `id`, `domains` (including `ticket`), `status`, and `apps`.
+Use an inline list of stable app slugs for `apps`. Status convention is `backlog`,
+`ready`, `in-progress`, `blocked`, `done`, or `cancelled`.
+
+Optional metadata is `depends_on`, `parent`, `kind`, `tags`, `aliases`, and `source`.
+Use `depends_on: []` by default; otherwise list ticket IDs inline for **hard
+prerequisites only**. `parent` is a single ticket ID for outcome containment, not
+a dependency. Kind convention is `outcome`, `change`, `bug`, or `research`.
+
+```markdown
+---
+id: ARC-0001
+domains: [ticket]
+status: backlog
+apps: [mind-weaver, darkness]
+depends_on: []
+kind: change
+---
+
+# Agree on a shared planning contract
+
+## Summary
+Define the ticket contract used by both apps.
+
+## Acceptance Criteria
+- Both apps document the same immutable ticket identity contract.
+
+## Dependencies
+Hard prerequisites: none (see frontmatter depends_on).
+Shared contract decisions: agree on field names before implementing consumers.
+Resource conflicts: coordinate edits to shared planning notes.
+
+## Verification
+Not run
+
+## Implementation Notes
+Keep the initial schema independent of runtime scheduling.
+```
+
+The four level-two headings above are required. Acceptance Criteria needs at
+least one ordinary `- ` bullet, not a checkbox: these are outcome criteria, not
+daily tasks. Dependencies describes shared contract decisions and resource
+conflicts separately from frontmatter hard prerequisites. Verification records
+actual check evidence (for example, command and result) or `Not run`.
+Implementation Notes is optional but recommended; omitting it produces a warning.
+
+Generic domain validation checks metadata presence and heading/bullet structure
+only for ticket notes. It does **not** enforce status/kind enums, field types,
+nonempty app lists, slug/ID formats, ID immutability or global uniqueness,
+reference existence, dependency/parent cycles, ordinary versus checkbox bullets,
+or verification evidence. Notes without the `ticket` domain are skipped by ticket
+schema checks. The CLI also performs a filesystem scan for duplicate note IDs
+(available independently via `mw notes validate --all`); neither check validates
+ticket relationships.
+
+```sh
+mw schema list --json
+mw schema show ticket --json
+mw notes validate --domain ticket
+mw query notes --domain ticket
+```
+
+Schema discovery is configuration-free and read-only. The validation CLI scans
+the configured notes root for ID conflicts, but its domain-schema checks use
+DB-indexed note content, not a fresh Markdown read. Both domain checks and the
+generic query can be stale until an explicitly requested index refresh. There is
+no ticket CLI subcommand, projection, scheduler, visualization, or automatic
+status update from agent activity.
+
+The existing Neovim commands `:MWSchemas`, `:MWSchema ticket`, and `:MWAddDomain ticket`
+can discover `ticket` through the engine schema endpoints; no editor changes are required.
+They must use a build containing this schema. The installed CLI may be older
+than the checkout: select a new build explicitly, rather than assuming `mw` on
+`PATH` or the editor's configured executable has changed. For example, from this
+repository, `cargo run -p mw -- schema show ticket --json` selects the checkout;
+after building, select its absolute `target/debug/mw` path in the editor's
+existing engine configuration. Restart or rediscover if the editor cached the
+old schema list. Adding a domain is not a ticket wizard: review required metadata,
+headings, and conventions in the note. Unsaved buffers are not CLI validation input.
 
 ## Validation modes
 

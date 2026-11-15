@@ -1,0 +1,48 @@
+domain: ticket
+version: 0.1
+
+meta:
+  required:
+    - id
+    - domains
+    - status
+    - apps
+  allowed:
+    - id
+    - domains
+    - status
+    - apps
+    - depends_on
+    - parent
+    - kind
+    - tags
+    - aliases
+    - source
+  rules:
+    domains_must_include: ticket
+
+sections:
+  required_all:
+    - "## Summary"
+    - "## Acceptance Criteria"
+    - "## Dependencies"
+    - "## Verification"
+  recommended:
+    - Implementation Notes
+  structure:
+    Acceptance Criteria:
+      min_bullets: 1
+
+notes:
+  - "One Markdown note per ticket, separate from the task dashboard workflow."
+  - "id is immutable and globally unique across notes; ARC-0001 is recommended, not a required format."
+  - "status convention: backlog, ready, in-progress, blocked, done, cancelled."
+  - "apps is an inline list of stable app slugs, for example [mind-weaver, darkness]."
+  - "depends_on is an optional inline list of ticket IDs for hard prerequisites only; use [] by default."
+  - "parent is an optional single ticket ID for outcome containment, not a prerequisite."
+  - "kind convention: outcome, change, bug, research. tags, aliases, and source are optional."
+  - "Use level-two headings and at least one ordinary '- ' bullet in Acceptance Criteria, not task checkboxes."
+  - "Dependencies describes shared contract decisions and resource conflicts separately from frontmatter hard prerequisites."
+  - "Verification records actual check evidence or 'Not run'. Implementation Notes is optional and recommended."
+  - "Generic ticket validation checks metadata presence and heading/bullet structure only; it does not enforce enums, field types, slug/ID formats, immutability, uniqueness, references, cycles, ordinary versus checkbox bullets, or verification evidence."
+  - "No automatic status changes from agent activity, scheduling, ticket projection, or visualization."

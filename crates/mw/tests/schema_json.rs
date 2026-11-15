@@ -111,6 +111,7 @@ fn expected_list() -> Value {
         {"domain": "programming-language", "aliases": ["programmingLanguage"]},
         {"domain": "recipe", "aliases": []},
         {"domain": "task", "aliases": []},
+        {"domain": "ticket", "aliases": []},
         {"domain": "vocabulary-index", "aliases": ["vocabularyIndex"]},
         {"domain": "writing-character", "aliases": ["writingCharacter"]}
     ]})
@@ -174,6 +175,59 @@ fn all_schemas_and_aliases_have_exact_envelopes_and_full_documents() {
 }
 
 #[test]
+fn ticket_discovery_exposes_metadata_structure_and_conventions() {
+    let sandbox = Sandbox::new();
+    let ticket = sandbox.json(&["show", "ticket", "--json"]);
+    assert_eq!(ticket["schemaVersion"], "1");
+    assert_eq!(ticket["domain"], "ticket");
+    let schema = &ticket["schema"];
+    assert_eq!(schema["domain"], "ticket");
+    assert_eq!(schema["version"], json!(0.1));
+    assert_eq!(
+        schema["meta"]["required"],
+        json!(["id", "domains", "status", "apps"])
+    );
+    assert_eq!(
+        schema["meta"]["allowed"],
+        json!([
+            "id",
+            "domains",
+            "status",
+            "apps",
+            "depends_on",
+            "parent",
+            "kind",
+            "tags",
+            "aliases",
+            "source"
+        ])
+    );
+    assert_eq!(schema["meta"]["rules"]["domains_must_include"], "ticket");
+    assert_eq!(
+        schema["sections"]["required_all"],
+        json!([
+            "## Summary",
+            "## Acceptance Criteria",
+            "## Dependencies",
+            "## Verification"
+        ])
+    );
+    assert_eq!(
+        schema["sections"]["structure"]["Acceptance Criteria"]["min_bullets"],
+        1
+    );
+    assert_eq!(
+        schema["sections"]["recommended"],
+        json!(["Implementation Notes"])
+    );
+    assert!(schema["notes"].as_array().unwrap().iter().any(|note| {
+        note.as_str()
+            .unwrap()
+            .contains("does not enforce enums, field types")
+    }));
+}
+
+#[test]
 fn missing_malformed_and_token_configs_are_irrelevant_and_create_nothing() {
     let sandbox = Sandbox::new();
     let token_command = format!(
@@ -211,6 +265,9 @@ fn unknown_case_filenames_and_paths_fail_without_stdout_or_side_effects() {
     let sandbox = Sandbox::new();
     for name in [
         "unknown",
+        "Ticket",
+        "tickets",
+        "ticket.yaml",
         "task-index.yaml",
         "devTool.yml",
         "../glossary",

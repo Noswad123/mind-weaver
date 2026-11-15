@@ -276,12 +276,14 @@ local notes pipeline; Hive Sync remains parked as optional app-suite work.
 ## Domain note types
 
 MindWeaver supports multiple note shapes through domain schemas in
-`internal/schema/templates/*.yaml`.
+`legacy/go/internal/schema/templates/*.yaml` (embedded in the Rust engine).
 
 - `glossary`: richer definition-oriented notes with deeper explanation and links.
 - `abbreviation-index`: scan-first abbreviation/acronym lists, usually grouped by letter.
 - `vocabulary-index`: language-learning vocabulary/phrase banks, usually grouped by topic or letter.
 - `recipe`: culinary recipe notes with extracted recipe/ingredient projections.
+- `ticket`: one note per cross-app planning ticket, separate from the `task`
+  dashboard workflow. See [ticket conventions and validation limits](docs/cli.md#ticket-notes).
 
 Domains can also be composed. Prefer structural domains for shape and scope
 domains only where they add useful distinction:

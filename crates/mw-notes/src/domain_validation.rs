@@ -31,6 +31,7 @@ const DOMAIN_SCHEMAS: &[EmbeddedSchema] = &[
     embedded_schema!("programming-language", ["programmingLanguage"]),
     embedded_schema!("recipe", []),
     embedded_schema!("task", []),
+    embedded_schema!("ticket", []),
     embedded_schema!("vocabulary-index", ["vocabularyIndex"]),
     embedded_schema!("writing-character", ["writingCharacter"]),
 ];
@@ -781,6 +782,7 @@ mod tests {
                 "programming-language",
                 "recipe",
                 "task",
+                "ticket",
                 "vocabulary-index",
                 "writing-character",
             ]
@@ -895,6 +897,102 @@ mod tests {
             assert!(result.has_errors);
             assert!(result.violations[0].errors[0].contains("migrate"));
         }
+    }
+
+    const TICKET: &str = r#"---
+id: ARC-0001
+domains: [ticket]
+status: backlog
+apps: [mind-weaver, darkness]
+depends_on: []
+---
+# Cross-app planning
+
+## Summary
+Define a shared contract.
+
+## Acceptance Criteria
+- Both apps agree on the contract.
+
+## Dependencies
+Shared contract decisions: agree on IDs.
+Resource conflicts: coordinate edits to shared notes.
+
+## Verification
+Not run
+
+## Implementation Notes
+Keep the first slice small.
+"#;
+
+    #[test]
+    fn ticket_accepts_cross_app_note_and_warns_only_for_optional_notes() {
+        let result = validate_domain_notes("ticket", [("tickets/ARC-0001.md", TICKET)]).unwrap();
+        assert_eq!(result.domain, "ticket");
+        assert_eq!(result.checked, 1);
+        assert!(result.violations.is_empty());
+        assert!(!result.has_errors);
+
+        let content = TICKET.replace("## Implementation Notes\nKeep the first slice small.\n", "");
+        let result = validate_domain_notes("ticket", [("ticket.md", content)]).unwrap();
+        assert!(!result.has_errors);
+        assert!(result.violations[0].errors.is_empty());
+        assert_eq!(
+            result.violations[0].warns,
+            ["missing recommended section: Implementation Notes"]
+        );
+    }
+
+    #[test]
+    fn ticket_rejects_missing_metadata_sections_and_acceptance_bullets() {
+        for (line, error) in [
+            ("id: ARC-0001\n", "missing meta.id"),
+            ("status: backlog\n", "missing meta.status"),
+            ("apps: [mind-weaver, darkness]\n", "missing meta.apps"),
+            (
+                "- Both apps agree on the contract.\n",
+                "Acceptance Criteria must contain at least 1 bullet(s)",
+            ),
+        ] {
+            let content = TICKET.replace(line, "");
+            let result = validate_domain_notes("ticket", [("ticket.md", content)]).unwrap();
+            assert!(result.has_errors, "{line}");
+            assert_eq!(result.violations[0].errors, [error]);
+        }
+        for section in [
+            "Summary",
+            "Acceptance Criteria",
+            "Dependencies",
+            "Verification",
+        ] {
+            let content = TICKET.replace(&format!("## {section}\n"), "");
+            let result = validate_domain_notes("ticket", [("ticket.md", content)]).unwrap();
+            assert!(result.has_errors, "{section}");
+            assert_eq!(
+                result.violations[0].errors,
+                [format!("missing required section: ## {section}")]
+            );
+        }
+    }
+
+    #[test]
+    fn ticket_validation_does_not_enforce_metadata_conventions_or_references() {
+        let content = TICKET
+            .replace("ARC-0001", "arbitrary-note-id")
+            .replace("status: backlog", "status: custom-state")
+            .replace("apps: [mind-weaver, darkness]", "apps: not-a-list")
+            .replace(
+                "depends_on: []",
+                "depends_on: [arbitrary-note-id, missing-id]\nparent: arbitrary-note-id\nkind: custom-kind",
+            )
+            .replace("- Both apps", "- [ ] Both apps");
+        let result = validate_domain_notes(
+            "ticket",
+            [("first.md", &content), ("duplicate-id.md", &content)],
+        )
+        .unwrap();
+        assert!(!result.has_errors);
+        assert!(result.violations.is_empty());
     }
 
     #[test]
