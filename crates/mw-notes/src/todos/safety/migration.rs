@@ -14,6 +14,13 @@ fn version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(value)
 }
 
+fn absent_revision() -> String {
+    "absent".into()
+}
+fn is_absent_revision(value: &str) -> bool {
+    value == "absent"
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskMigrationChange {
@@ -31,6 +38,11 @@ pub struct TaskMigrationPlan {
     pub notes_dir: String,
     pub dashboard_path: String,
     pub dashboard_revision: String,
+    #[serde(
+        default = "absent_revision",
+        skip_serializing_if = "is_absent_revision"
+    )]
+    pub dashboard_manifest_revision: String,
     #[serde(default)]
     pub bootstrap_legacy_dashboard: bool,
     pub observations: BTreeMap<String, String>,
@@ -89,20 +101,25 @@ pub fn plan_task_migration(
     plan_task_migration_with_legacy_dashboard(notes_dir, dashboard_path, false)
 }
 
-/// Allows a reviewed legacy projection upgrade only when every visible row matches a source.
+/// Allows a reviewed unversioned projection upgrade only when each row uniquely matches a source.
+/// A generated clean dashboard's reserved generation field forbids this fallback.
 pub fn plan_task_migration_with_legacy_dashboard(
     notes_dir: impl AsRef<Path>,
     dashboard_path: impl AsRef<Path>,
     allow_legacy_dashboard: bool,
 ) -> io::Result<TaskMigrationPlan> {
     let (root, dashboard_path) = paths(notes_dir.as_ref(), dashboard_path.as_ref())?;
-    let dashboard = Snapshot::read(&dashboard_path)?;
+    publication::ensure_root_idle(&root)?;
+    let loaded = projection::Dashboard::load(&root, &dashboard_path)?;
+    let dashboard = &loaded.snapshot;
+    publication::ensure_idle(&dashboard_path)?;
     let mut plan = TaskMigrationPlan {
         schema_version: "1".into(),
         kind: "task-migration-plan".into(),
         notes_dir: path_string(&root)?,
         dashboard_path: path_string(&dashboard_path)?,
         dashboard_revision: state(&dashboard),
+        dashboard_manifest_revision: state(&loaded.sidecar),
         bootstrap_legacy_dashboard: allow_legacy_dashboard,
         observations: BTreeMap::new(),
         changes: Vec::new(),
@@ -148,8 +165,13 @@ pub fn plan_task_migration_with_legacy_dashboard(
     if let Err(e) = scan_task_snapshots_with_replacements(&root, &replacements).and_then(
         |(todos, _, sources)| {
             reject_dashboard_source(&root, &dashboard, &sources)?;
-            validate_migration_dashboard(&dashboard, &todos, allow_legacy_dashboard)?;
-            render(&todos, &dashboard)
+            if validate_migration_dashboard(&loaded, &todos, allow_legacy_dashboard)? {
+                return render(&todos, &dashboard).map(|markdown| projection::Bundle {
+                    markdown,
+                    manifest: None,
+                });
+            }
+            loaded.render(&todos)
         },
     ) {
         plan.blockers
@@ -159,28 +181,32 @@ pub fn plan_task_migration_with_legacy_dashboard(
 }
 
 fn validate_migration_dashboard(
-    dashboard: &Snapshot,
+    loaded: &projection::Dashboard,
     todos: &[TaskIndexTodo],
     allow_legacy: bool,
-) -> io::Result<()> {
-    match dashboard_rows(dashboard, false) {
+) -> io::Result<bool> {
+    match loaded.rows(false) {
         Ok(rows) => {
             return if pending(&rows) {
                 Err(invalid(
-                    "pending dashboard checkbox edits; resolve before migration",
+                    "pending dashboard checkbox edits; sync first before migration",
                 ))
             } else {
-                Ok(())
+                Ok(false)
             };
         }
         Err(e) if !allow_legacy => return Err(e),
         Err(_) => {}
     }
-    let content = std::str::from_utf8(dashboard.bytes.as_deref().unwrap_or_default())
+    let content = std::str::from_utf8(loaded.snapshot.bytes.as_deref().unwrap_or_default())
         .map_err(|_| invalid("dashboard is not UTF-8"))?;
+    if loaded.sidecar.bytes.is_some() || projection::has_generation_marker(content)? {
+        return Err(invalid(
+            "generated clean dashboard baseline is missing or invalid; --bootstrap-legacy-dashboard cannot adopt its checkboxes; restore matching generation/manifest state",
+        ));
+    }
     let prefix = extract_frontmatter_prefix(content)?;
     let body = &content[prefix.map_or(0, str::len)..];
-    // Never downgrade any versioned or damaged protocol document to legacy syntax.
     if body.contains("mw-dashboard") {
         return Err(invalid(
             "reserved dashboard markers forbid legacy bootstrap",
@@ -229,14 +255,14 @@ fn validate_migration_dashboard(
         }
         if task.done != row[1].eq_ignore_ascii_case("x") {
             return Err(invalid(
-                "pending legacy dashboard checkbox edits; resolve before migration",
+                "pending legacy dashboard checkbox edits; sync/reconcile these before migration; bootstrap never writes checkbox state back to sources",
             ));
         }
     }
     if !title_seen || groups != FOCUS_GROUPS.len() {
         return Err(invalid("incomplete legacy dashboard headings"));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn replacements(plan: &TaskMigrationPlan) -> BTreeMap<String, String> {
@@ -481,10 +507,10 @@ pub fn commit_task_migration(
             "migration plan is stale, altered, or blocked; preview again",
         ));
     }
-    let dashboard = Snapshot::read(dashboard_path.as_ref())?;
+    let loaded = projection::Dashboard::load(notes_dir.as_ref(), dashboard_path.as_ref())?;
     let upgrade_legacy = plan.bootstrap_legacy_dashboard
-        && dashboard.bytes.is_some()
-        && dashboard_rows(&dashboard, false).is_err();
+        && loaded.snapshot.bytes.is_some()
+        && loaded.rows(false).is_err();
     if plan.changes.is_empty() && !upgrade_legacy {
         return Ok(TaskMigrationResult {
             schema_version: "1".into(),
@@ -496,6 +522,8 @@ pub fn commit_task_migration(
     }
     let (root, dashboard_path) = paths(notes_dir.as_ref(), dashboard_path.as_ref())?;
     let _lock = Lock::acquire(&root)?;
+    let _dashboard_lock = publication::DashboardLock::acquire(&dashboard_path)?;
+    publication::ensure_idle(&dashboard_path)?;
     if plan_task_migration_with_legacy_dashboard(
         &root,
         &dashboard_path,
@@ -507,11 +535,14 @@ pub fn commit_task_migration(
             "migration plan is stale, altered, or blocked; preview again",
         ));
     }
-    let dashboard = Snapshot::read(&dashboard_path)?;
+    let mut loaded = projection::Dashboard::load(&root, &dashboard_path)?;
+    if upgrade_legacy {
+        loaded.legacy = true;
+    }
+    let dashboard = &loaded.snapshot;
     let (todos, _, sources) = scan_task_snapshots_with_replacements(&root, &replacements(plan))?;
     reject_dashboard_source(&root, &dashboard, &sources)?;
-    let projection = render(&todos, &dashboard)?;
-    let dashboard_temp = dashboard.prepare(&projection)?;
+    let projection = loaded.render(&todos)?;
     let mut prepared = Vec::new();
     for change in &plan.changes {
         let snapshot = Snapshot::read(&root.join(&change.source_path))?;
@@ -553,6 +584,9 @@ pub fn commit_task_migration(
         if let Some(bytes) = &dashboard.bytes {
             write_backup("dashboard.bak", bytes)?;
         }
+        if let Some(bytes) = &loaded.sidecar.bytes {
+            write_backup("manifest.bak", bytes)?;
+        }
         fs::File::open(&backup)?.sync_all()?;
         fs::File::open(root.join(".mw"))?.sync_all()?;
         backups_durable = true;
@@ -565,18 +599,7 @@ pub fn commit_task_migration(
         {
             return Err(invalid("migration observations changed before publication"));
         }
-        for (snapshot, temp) in prepared {
-            dashboard.recheck()?;
-            if fs::canonicalize(&snapshot.path)? != snapshot.path {
-                return Err(invalid("source path identity changed during migration"));
-            }
-            snapshot.recheck()?;
-            temp.persist(&snapshot.path).map_err(|e| e.error)?;
-            modified.push(path_string(&snapshot.path)?);
-            fs::File::open(snapshot.path.parent().unwrap())?.sync_all()?;
-            checkpoint("migration-source-committed");
-        }
-        // Recheck all observations, including unmodified canonical sources and ledger evidence.
+        // Include unchanged observations as exact no-op targets in the durable intent.
         let current_paths: BTreeSet<_> = walk_markdown_files(&root)?
             .into_iter()
             .map(|p| path_string(p.strip_prefix(&root).unwrap()))
@@ -584,22 +607,51 @@ pub fn commit_task_migration(
         if current_paths != plan.observations.keys().cloned().collect() {
             return Err(invalid("Markdown discovery changed during migration"));
         }
-        let replacements = replacements(plan);
         for (rel, observed) in &plan.observations {
-            let expected = replacements
-                .get(rel)
-                .map(|s| revision(s.as_bytes()))
-                .unwrap_or_else(|| observed.clone());
-            if state(&Snapshot::read(&root.join(rel))?) != expected {
+            if state(&Snapshot::read(&root.join(rel))?) != *observed {
                 return Err(invalid(format!("source changed during migration: {rel}")));
             }
         }
-        dashboard.recheck()?;
-        dashboard_temp
-            .persist(&dashboard.path)
-            .map_err(|e| e.error)?;
+        let snapshots: Vec<_> = plan
+            .observations
+            .keys()
+            .filter(|rel| root.join(rel) != dashboard.path)
+            .map(|rel| Snapshot::read(&root.join(rel)))
+            .collect::<io::Result<_>>()?;
+        for snapshot in &snapshots {
+            let rel = snapshot.path.strip_prefix(&root).unwrap().to_str().unwrap();
+            if state(snapshot) != plan.observations[rel] {
+                return Err(invalid(
+                    "source changed after migration observation verification",
+                ));
+            }
+        }
+        let targets: Vec<_> = snapshots
+            .iter()
+            .map(|s| {
+                let rel = s.path.strip_prefix(&root).unwrap().to_str().unwrap();
+                let bytes = plan
+                    .changes
+                    .iter()
+                    .find(|c| c.source_path == rel)
+                    .map(|c| c.replacement.as_bytes())
+                    .unwrap_or_else(|| s.bytes.as_deref().unwrap());
+                (s, bytes)
+            })
+            .collect();
+        let publication_result = loaded.publish(&targets, &projection);
+        for change in &plan.changes {
+            if state(&Snapshot::read(&root.join(&change.source_path))?)
+                == revision(change.replacement.as_bytes())
+            {
+                modified.push(path_string(&root.join(&change.source_path))?);
+            }
+        }
+        publication_result?;
         modified.push(path_string(&dashboard.path)?);
-        fs::File::open(dashboard.path.parent().unwrap())?.sync_all()?;
+        if projection.manifest.is_some() {
+            modified.push(path_string(&loaded.sidecar.path)?);
+        }
         Ok(())
     })();
     if let Err(e) = publication {
@@ -685,6 +737,7 @@ mod tests {
             let upgraded = fs::read_to_string(&dashboard).unwrap();
             assert!(upgraded.starts_with(prefix));
             assert!(upgraded.contains(HEADER));
+            assert!(!projection::sidecar_path(&dashboard).exists());
             assert_eq!(
                 dashboard_rows(&Snapshot::read(&dashboard).unwrap(), false)
                     .unwrap()
@@ -741,6 +794,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dashboard = root.path().join("dashboard.md");
         fs::write(root.path().join("a.md"), legacy_source(true)).unwrap();
+        fs::write(&dashboard, format!("{HEADER}\n")).unwrap();
         project(root.path(), &dashboard, false, false).unwrap();
         let strict = fs::read_to_string(&dashboard).unwrap();
         let legacy = legacy_dashboard("- [ ] Work [[tasks]]\n");
@@ -791,6 +845,74 @@ mod tests {
     }
 
     #[test]
+    fn generated_clean_dashboard_cannot_bootstrap_a_missing_sidecar() {
+        for field in ["valid", "invalid"] {
+            let root = tempfile::tempdir().unwrap();
+            let dashboard = root.path().join("dashboard.md");
+            let source = root.path().join("a.md");
+            fs::write(&source, legacy_source(true)).unwrap();
+            project(root.path(), &dashboard, false, false).unwrap();
+            let sidecar = projection::sidecar_path(&dashboard);
+            fs::remove_file(&sidecar).unwrap();
+            if field == "invalid" {
+                let text = fs::read_to_string(&dashboard).unwrap();
+                let generation = text
+                    .lines()
+                    .find(|l| l.starts_with("mw_dashboard_generation:"))
+                    .unwrap();
+                fs::write(
+                    &dashboard,
+                    text.replace(generation, "mw_dashboard_generation: false"),
+                )
+                .unwrap();
+            }
+            let original = fs::read(&dashboard).unwrap();
+            let source_before = fs::read(&source).unwrap();
+            let plan =
+                plan_task_migration_with_legacy_dashboard(root.path(), &dashboard, true).unwrap();
+            assert!(plan.blockers.iter().any(|b| b.contains("cannot adopt")));
+            assert!(commit_task_migration(root.path(), &dashboard, &plan).is_err());
+            assert_eq!(fs::read(&dashboard).unwrap(), original);
+            assert_eq!(fs::read(&source).unwrap(), source_before);
+            assert!(!sidecar.exists());
+        }
+    }
+
+    #[test]
+    fn shipped_v1_plans_default_manifest_observation_to_absent_only() {
+        let root = tempfile::tempdir().unwrap();
+        let dashboard = root.path().join("dashboard.md");
+        fs::write(root.path().join("a.md"), legacy_source(false)).unwrap();
+        fs::write(&dashboard, legacy_dashboard("- [ ] Work [[tasks]]\n")).unwrap();
+        let plan =
+            plan_task_migration_with_legacy_dashboard(root.path(), &dashboard, true).unwrap();
+        let encoded = serde_json::to_value(&plan).unwrap();
+        assert!(encoded.get("dashboardManifestRevision").is_none());
+        let shipped: TaskMigrationPlan = serde_json::from_value(encoded).unwrap();
+        assert_eq!(shipped.dashboard_manifest_revision, "absent");
+        commit_task_migration(root.path(), &dashboard, &shipped).unwrap();
+        let conversion =
+            projection::plan_dashboard_with_archives(root.path(), &dashboard, &[], true).unwrap();
+        projection::commit_dashboard(root.path(), &dashboard, &conversion).unwrap();
+        let clean = plan_task_migration(root.path(), &dashboard).unwrap();
+        let mut encoded = serde_json::to_value(&clean).unwrap();
+        assert_ne!(clean.dashboard_manifest_revision, "absent");
+        encoded
+            .as_object_mut()
+            .unwrap()
+            .remove("dashboardManifestRevision");
+        let unobserved: TaskMigrationPlan = serde_json::from_value(encoded).unwrap();
+        let markdown = fs::read(&dashboard).unwrap();
+        let sidecar = fs::read(projection::sidecar_path(&dashboard)).unwrap();
+        assert!(commit_task_migration(root.path(), &dashboard, &unobserved).is_err());
+        assert_eq!(fs::read(&dashboard).unwrap(), markdown);
+        assert_eq!(
+            fs::read(projection::sidecar_path(&dashboard)).unwrap(),
+            sidecar
+        );
+    }
+
+    #[test]
     fn empty_roots_and_legacy_dashboard_have_explicit_clean_semantics() {
         let root = tempfile::tempdir().unwrap();
         let dashboard = root.path().join("dashboard.md");
@@ -831,6 +953,13 @@ mod tests {
                 .unwrap()
                 .projection_updated
         );
+        assert!(
+            projection::Dashboard::load(root.path(), &dashboard)
+                .unwrap()
+                .rows(false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -857,7 +986,6 @@ mod tests {
         HOOK.with(|h| {
             *h.borrow_mut() = Some(Box::new(move |stage| {
                 if stage == "migration-source-committed" {
-                    // The reviewed legacy projection stays visible until every source is published.
                     assert_eq!(fs::read(&external).unwrap(), legacy_bytes);
                 }
             }))
@@ -865,7 +993,10 @@ mod tests {
         let result = commit_task_migration(root.path(), &dashboard, &plan);
         HOOK.with(|h| *h.borrow_mut() = None);
         assert!(result.unwrap().projection_updated);
-        let rows = dashboard_rows(&Snapshot::read(&dashboard).unwrap(), false).unwrap();
+        let rows = projection::Dashboard::load(root.path(), &dashboard)
+            .unwrap()
+            .rows(false)
+            .unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|(b, done)| b.text == "Work" && *done));
         assert!(
@@ -897,6 +1028,7 @@ mod tests {
         assert!(message.contains("modified paths: []"));
         assert!(message.contains("backups durable: true"));
         assert!(message.contains("do not blindly retry"));
+        assert!(message.contains("backup directory:"));
         assert_eq!(
             fs::read_to_string(&dashboard).unwrap(),
             "external dashboard"
@@ -924,7 +1056,7 @@ mod tests {
         assert_eq!(confirmed, plan);
         let result = commit_task_migration(root.path(), &dashboard, &confirmed).unwrap();
         assert!(result.projection_updated);
-        assert_eq!(result.modified_paths.len(), 4);
+        assert_eq!(result.modified_paths.len(), 5);
         let backup = Path::new(result.backup_path.as_ref().unwrap());
         assert_eq!(
             fs::read(backup.join("source-0.bak")).unwrap(),

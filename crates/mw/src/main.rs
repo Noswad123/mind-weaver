@@ -381,6 +381,11 @@ enum QueryCommand {
 
 #[derive(Debug, Subcommand)]
 enum TodosCommand {
+    /// Repair an interrupted source/dashboard publication without adopting external edits.
+    Dashboard {
+        #[command(subcommand)]
+        command: DashboardCommand,
+    },
     /// Mark one observed task done; does not archive it.
     Done {
         #[arg(long)]
@@ -498,6 +503,34 @@ enum TodosCommand {
     Archive {
         #[command(subcommand)]
         command: ArchiveCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DashboardCommand {
+    /// Read-only conversion preview bound to dashboard, manifest and source observations.
+    Plan {
+        #[arg(long)]
+        json: bool,
+        /// Confirm all external V1 archive operations have been reviewed and completed.
+        #[arg(long)]
+        external_v1_archives_reviewed: bool,
+        /// Observe a known archive without modifying it; repeat for multiple paths.
+        #[arg(long, requires = "external_v1_archives_reviewed")]
+        archive_path: Vec<PathBuf>,
+    },
+    /// Convert exactly the reviewed format plan, preserving backups.
+    Commit {
+        #[arg(long, value_parser = ["-"])]
+        plan: String,
+    },
+    /// Complete only exact journal-bound before/after states; emit JSON.
+    Recover {
+        #[arg(long)]
+        json: bool,
+        /// Explicitly authorize the reviewed archive destination when outside the notes root.
+        #[arg(long)]
+        archive_path: Option<PathBuf>,
     },
 }
 
@@ -680,8 +713,65 @@ fn tui_command(command: Option<TuiCommand>) -> Result<()> {
     )
 }
 
+fn stdin_json<T: serde::de::DeserializeOwned>() -> Result<T> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(32 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 32 * 1024 * 1024 {
+        bail!("dashboard plan stdin exceeds 32 MiB limit");
+    }
+    serde_json::from_slice(&bytes).context("strict dashboard JSON stdin")
+}
+
 fn todos_command(command: Option<TodosCommand>) -> Result<()> {
     match command {
+        Some(TodosCommand::Dashboard {
+            command:
+                DashboardCommand::Plan {
+                    json: _,
+                    external_v1_archives_reviewed,
+                    archive_path,
+                },
+        }) => {
+            let cfg = config::load()?;
+            let plan = if external_v1_archives_reviewed {
+                mw_notes::DashboardPlan::plan_with_archive_review(
+                    &cfg.notes_dir,
+                    &cfg.dashboard_path,
+                    &archive_path,
+                )?
+            } else {
+                mw_notes::plan_dashboard(&cfg.notes_dir, &cfg.dashboard_path)?
+            };
+            write_json(&plan)
+        }
+        Some(TodosCommand::Dashboard {
+            command: DashboardCommand::Commit { plan: _ },
+        }) => {
+            let cfg = config::load()?;
+            let plan: mw_notes::DashboardPlan = stdin_json()?;
+            write_json(&mw_notes::commit_dashboard(
+                &cfg.notes_dir,
+                &cfg.dashboard_path,
+                &plan,
+            )?)
+        }
+        Some(TodosCommand::Dashboard {
+            command:
+                DashboardCommand::Recover {
+                    json: _,
+                    archive_path,
+                },
+        }) => {
+            let cfg = config::load()?;
+            write_json(&mw_notes::recover_dashboard_publication_with_archive(
+                &cfg.notes_dir,
+                &cfg.dashboard_path,
+                archive_path.as_deref(),
+            )?)
+        }
         Some(TodosCommand::Done {
             id,
             expected_revision,
@@ -1058,7 +1148,7 @@ fn todos_inspect_command(id: &str) -> Result<()> {
 
 fn todos_archive_command(command: ArchiveCommand) -> Result<()> {
     let cfg = config::load()?;
-    fn stdin_json<T: serde::de::DeserializeOwned>() -> Result<T> {
+    fn stdin_json() -> Result<Vec<u8>> {
         use std::io::Read;
         let mut bytes = Vec::new();
         std::io::stdin()
@@ -1067,7 +1157,7 @@ fn todos_archive_command(command: ArchiveCommand) -> Result<()> {
         if bytes.len() > 4 * 1024 * 1024 {
             bail!("archive stdin exceeds 4 MiB limit");
         }
-        serde_json::from_slice(&bytes).context("strict archive JSON stdin")
+        Ok(bytes)
     }
     match command {
         ArchiveCommand::Plan {
@@ -1075,15 +1165,37 @@ fn todos_archive_command(command: ArchiveCommand) -> Result<()> {
             expected_revision,
             archive_path,
             json: _,
-        } => write_json(&mw_notes::plan_archive(
-            &cfg.notes_dir,
-            &cfg.dashboard_path,
-            archive_path,
-            &id,
-            &expected_revision,
-        )?),
+        } => {
+            if mw_notes::dashboard_is_legacy(&cfg.notes_dir, &cfg.dashboard_path)? {
+                write_json(&mw_notes::plan_archive(
+                    &cfg.notes_dir,
+                    &cfg.dashboard_path,
+                    archive_path,
+                    &id,
+                    &expected_revision,
+                )?)
+            } else {
+                write_json(&mw_notes::plan_archive_v2(
+                    &cfg.notes_dir,
+                    &cfg.dashboard_path,
+                    archive_path,
+                    &id,
+                    &expected_revision,
+                )?)
+            }
+        }
         ArchiveCommand::Commit { plan: _ } => {
-            let plan: mw_notes::ArchivePlan = stdin_json()?;
+            let bytes = stdin_json()?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if value["schemaVersion"] == "2" {
+                let plan: mw_notes::ArchivePlanV2 = serde_json::from_slice(&bytes)?;
+                return write_json(&mw_notes::commit_archive_v2(
+                    &cfg.notes_dir,
+                    &cfg.dashboard_path,
+                    &plan,
+                )?);
+            }
+            let plan: mw_notes::ArchivePlan = serde_json::from_slice(&bytes)?;
             write_json(&mw_notes::commit_archive(
                 &cfg.notes_dir,
                 &cfg.dashboard_path,
@@ -1094,14 +1206,35 @@ fn todos_archive_command(command: ArchiveCommand) -> Result<()> {
             archive_path,
             operation_id,
             json: _,
-        } => write_json(&mw_notes::inspect_archive(
-            &cfg.notes_dir,
-            &cfg.dashboard_path,
-            archive_path,
-            &operation_id,
-        )?),
+        } => {
+            if mw_notes::is_archive_v2(&archive_path)? {
+                write_json(&mw_notes::inspect_archive_v2(
+                    &cfg.notes_dir,
+                    &cfg.dashboard_path,
+                    archive_path,
+                    &operation_id,
+                )?)
+            } else {
+                write_json(&mw_notes::inspect_archive(
+                    &cfg.notes_dir,
+                    &cfg.dashboard_path,
+                    archive_path,
+                    &operation_id,
+                )?)
+            }
+        }
         ArchiveCommand::Recover { inspection: _ } => {
-            let inspection: mw_notes::ArchiveInspection = stdin_json()?;
+            let bytes = stdin_json()?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if value["schemaVersion"] == "2" {
+                let inspection: mw_notes::ArchiveInspectionV2 = serde_json::from_slice(&bytes)?;
+                return write_json(&mw_notes::recover_archive_v2(
+                    &cfg.notes_dir,
+                    &cfg.dashboard_path,
+                    &inspection,
+                )?);
+            }
+            let inspection: mw_notes::ArchiveInspection = serde_json::from_slice(&bytes)?;
             write_json(&mw_notes::recover_archive(
                 &cfg.notes_dir,
                 &cfg.dashboard_path,

@@ -30,9 +30,21 @@ impl Fixture {
         )
         .unwrap();
         fs::write(root.join("notes/tasks.md"), "---\nid: source\ndomains: [task]\ntask_active: true\n---\n## Todo\n### Do Now\n- [x] Done\n  arbitrary children\n- [ ] Keep\n").unwrap();
+        // This suite freezes the editor-facing V1 wire contract.
+        fs::write(
+            root.join("notes/dashboard.md"),
+            "<!-- mw-dashboard:v1 -->\n",
+        )
+        .unwrap();
         Self { root }
     }
     fn run(&self, args: &[&str], input: Option<&Value>) -> Output {
+        self.run_raw(
+            args,
+            input.map(|v| serde_json::to_vec(v).unwrap()).as_deref(),
+        )
+    }
+    fn run_raw(&self, args: &[&str], input: Option<&[u8]>) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_mw"))
             .args(args)
             .env_clear()
@@ -47,12 +59,7 @@ impl Fixture {
             .spawn()
             .unwrap();
         if let Some(input) = input {
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(&serde_json::to_vec(input).unwrap())
-                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
         } else {
             drop(child.stdin.take());
         }
@@ -102,6 +109,70 @@ impl Fixture {
         )
     }
 }
+
+#[test]
+fn raw_duplicate_authority_is_rejected_in_both_versions_and_commands() {
+    for v2 in [false, true] {
+        let f = Fixture::new();
+        if v2 {
+            fs::remove_file(f.root.join("notes/dashboard.md")).unwrap();
+            let out = f.run(&["todos", "sync"], None);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let p = f.plan();
+        let before = tree(&f.root);
+        let raw = serde_json::to_string(&p).unwrap();
+        let schema = if v2 { "2" } else { "1" };
+        let duplicate_version = raw.replacen("{", &format!("{{\"schemaVersion\":\"{schema}\","), 1);
+        let duplicate_nested = raw.replacen("\"raw\":", "\"raw\":\"ignored\",\"raw\":", 1);
+        for input in [duplicate_version, duplicate_nested] {
+            let out = f.run_raw(
+                &["todos", "archive", "commit", "--plan", "-"],
+                Some(input.as_bytes()),
+            );
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate field"));
+            assert_eq!(tree(&f.root), before);
+        }
+        f.ok(&["todos", "archive", "commit", "--plan", "-"], Some(&p));
+        let op = if v2 {
+            &p["operation"]["operationId"]
+        } else {
+            &p["operationId"]
+        };
+        let i = f.ok(
+            &[
+                "todos",
+                "archive",
+                "inspect",
+                "--archive-path",
+                "ledger.md",
+                "--operation-id",
+                op.as_str().unwrap(),
+                "--json",
+            ],
+            None,
+        );
+        let before = tree(&f.root);
+        let raw = serde_json::to_string(&i).unwrap();
+        for input in [
+            raw.replacen("{", &format!("{{\"schemaVersion\":\"{schema}\","), 1),
+            raw.replacen("\"raw\":", "\"raw\":\"ignored\",\"raw\":", 1),
+        ] {
+            let out = f.run_raw(
+                &["todos", "archive", "recover", "--inspection", "-"],
+                Some(input.as_bytes()),
+            );
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate field"));
+            assert_eq!(tree(&f.root), before);
+        }
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
@@ -131,7 +202,12 @@ fn plan_inspect_are_pure_and_roundtrip_dtos_match_contract() {
     assert_eq!(p["kind"], "task-archive-plan");
     assert_eq!(p["schemaVersion"], "1");
     assert_eq!(p["archiveRevision"], "absent");
-    assert_eq!(p["dashboardRevision"], "absent");
+    assert!(
+        p["dashboardRevision"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
     assert_eq!(p["taskCount"], 1);
     assert_eq!(
         p["rawByteCount"],

@@ -77,6 +77,346 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn dashboard_format_commands_convert_only_the_reviewed_inline_projection() {
+    let s = Sandbox::new();
+    let source = LEGACY_SOURCE
+        .replace("task-index", "task")
+        .replace("### Next", "### Do Now")
+        .replace("### Waiting", "### Blocked");
+    fs::write(s.0.join("notes/project.md"), &source).unwrap();
+    fs::write(
+        s.0.join("notes/dashboard.md"),
+        "---\nid: dashboard\ncustom: preserved\n---\n<!-- mw-dashboard:v1 -->\n",
+    )
+    .unwrap();
+    s.ok(&["todos", "refresh"], None);
+    let original = s.read("notes/dashboard.md");
+    assert!(String::from_utf8_lossy(&original).contains("mw-dashboard:v1"));
+    assert!(
+        fs::read_dir(s.0.join("notes/.mw"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let unconfirmed = s.ok(&["todos", "dashboard", "plan", "--json"], None).stdout;
+    let preview: Value = serde_json::from_slice(&unconfirmed).unwrap();
+    assert_eq!(preview["externalV1ArchivesReviewed"], false);
+    assert_eq!(s.read("notes/dashboard.md"), original);
+    assert!(!s.0.join("notes/.dashboard.md.mw.json").exists());
+    assert!(
+        fs::read_dir(s.0.join("notes/.mw"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    let refused = s.run(
+        &["todos", "dashboard", "commit", "--plan", "-"],
+        Some(&unconfirmed),
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("externalV1ArchivesReviewed"));
+    assert_eq!(s.read("notes/dashboard.md"), original);
+    assert!(!s.0.join("notes/.dashboard.md.mw.json").exists());
+    let plan = s
+        .ok(
+            &[
+                "todos",
+                "dashboard",
+                "plan",
+                "--external-v1-archives-reviewed",
+                "--json",
+            ],
+            None,
+        )
+        .stdout;
+    let preview: Value = serde_json::from_slice(&plan).unwrap();
+    assert_eq!(preview["externalV1ArchivesReviewed"], true);
+    assert_eq!(
+        preview["externalArchiveObservations"],
+        serde_json::json!({})
+    );
+    fs::write(
+        s.0.join("notes/project.md"),
+        format!("{source}\nexternal\n"),
+    )
+    .unwrap();
+    assert!(
+        !s.run(
+            &["todos", "dashboard", "commit", "--plan", "-"],
+            Some(&plan)
+        )
+        .status
+        .success()
+    );
+    assert_eq!(s.read("notes/dashboard.md"), original);
+    fs::write(s.0.join("notes/project.md"), &source).unwrap();
+    let result: Value = serde_json::from_slice(
+        &s.ok(
+            &["todos", "dashboard", "commit", "--plan", "-"],
+            Some(&plan),
+        )
+        .stdout,
+    )
+    .unwrap();
+    let backup = PathBuf::from(result["backupPath"].as_str().unwrap());
+    assert_eq!(fs::read(backup.join("dashboard.bak")).unwrap(), original);
+    let markdown = String::from_utf8(s.read("notes/dashboard.md")).unwrap();
+    assert!(!markdown.contains("<!--"));
+    assert!(markdown.contains("custom: preserved"));
+    assert!(markdown.contains("- [ ] Work [[project]]"));
+    assert_eq!(s.read("notes/project.md"), source.as_bytes());
+    assert_eq!(s.snapshot()["schemaVersion"], "1");
+    let config: Value = serde_json::from_slice(&s.ok(&["config", "json"], None).stdout).unwrap();
+    assert_eq!(config["schemaVersion"], "1");
+}
+
+#[test]
+fn dashboard_review_observes_repeated_external_archives_and_rejects_stale_history() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("notes/project.md"), "---\nid: project\ndomains: [task]\ntask_active: true\n---\n## Todo\n### Do Now\n- [x] Finished\n- [ ] Keep\n").unwrap();
+    fs::write(s.0.join("notes/dashboard.md"), "<!-- mw-dashboard:v1 -->\n").unwrap();
+    s.ok(&["todos", "refresh"], None);
+    let snapshot = s.snapshot();
+    let task = &snapshot["items"][0];
+    let archive_plan = s
+        .ok(
+            &[
+                "todos",
+                "archive",
+                "plan",
+                "--id",
+                task["id"].as_str().unwrap(),
+                "--expected-revision",
+                task["sourceRevision"].as_str().unwrap(),
+                "--archive-path",
+                "history.md",
+                "--json",
+            ],
+            None,
+        )
+        .stdout;
+    s.ok(
+        &["todos", "archive", "commit", "--plan", "-"],
+        Some(&archive_plan),
+    );
+    let history = s.read("history.md");
+    fs::write(s.0.join("history-copy.md"), &history).unwrap();
+    let dashboard = s.read("notes/dashboard.md");
+    let source = s.read("notes/project.md");
+    let args = [
+        "todos",
+        "dashboard",
+        "plan",
+        "--external-v1-archives-reviewed",
+        "--archive-path",
+        "history.md",
+        "--archive-path",
+        "history-copy.md",
+        "--json",
+    ];
+    let plan = s.ok(&args, None).stdout;
+    let preview: Value = serde_json::from_slice(&plan).unwrap();
+    assert_eq!(preview["externalV1ArchivesReviewed"], true);
+    let observations = preview["externalArchiveObservations"].as_object().unwrap();
+    assert_eq!(observations.len(), 2);
+    for path in ["history.md", "history-copy.md"] {
+        assert!(observations.contains_key(s.0.join(path).to_str().unwrap()));
+        assert_eq!(s.read(path), history);
+    }
+    assert_eq!(s.read("notes/dashboard.md"), dashboard);
+    assert!(!s.0.join("notes/.dashboard.md.mw.json").exists());
+
+    // Change only the managed document ID, retaining a valid completed one-record ledger.
+    let mut changed = String::from_utf8(history.clone()).unwrap();
+    let offset = changed.find("id: mw-archive-").unwrap() + "id: mw-archive-".len();
+    let replacement = if changed.as_bytes()[offset] == b'a' {
+        "b"
+    } else {
+        "a"
+    };
+    changed.replace_range(offset..offset + 1, replacement);
+    fs::write(s.0.join("history.md"), &changed).unwrap();
+    let refused = s.run(
+        &["todos", "dashboard", "commit", "--plan", "-"],
+        Some(&plan),
+    );
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("stale/altered"));
+    assert_eq!(s.read("notes/dashboard.md"), dashboard);
+    assert_eq!(s.read("notes/project.md"), source);
+    assert_eq!(s.read("history.md"), changed.as_bytes());
+    assert!(!s.0.join("notes/.dashboard.md.mw.json").exists());
+
+    let fresh_plan = s.ok(&args, None).stdout;
+    s.ok(
+        &["todos", "dashboard", "commit", "--plan", "-"],
+        Some(&fresh_plan),
+    );
+    assert!(s.0.join("notes/.dashboard.md.mw.json").is_file());
+    assert_eq!(s.read("history.md"), changed.as_bytes());
+    assert_eq!(s.read("history-copy.md"), history);
+    assert_eq!(s.read("notes/project.md"), source);
+    assert!(!s.0.join("unavailable").exists());
+}
+
+#[test]
+fn dashboard_plan_requires_explicit_review_for_paths_and_rejects_unknown_flags() {
+    let s = Sandbox::new();
+    for args in [
+        vec!["todos", "dashboard", "plan", "--archive-path", "history.md"],
+        vec![
+            "todos",
+            "dashboard",
+            "plan",
+            "--external-v1-archive-reviewed",
+        ],
+        vec![
+            "todos",
+            "dashboard",
+            "plan",
+            "--external-v1-archives-reviewed",
+            "--unknown-review",
+        ],
+    ] {
+        let output = s.run(&args, None);
+        assert_eq!(output.status.code(), Some(2));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("required arguments") || error.contains("unexpected argument"),
+            "{error}"
+        );
+        assert!(!s.0.join("notes/dashboard.md").exists());
+        assert!(!s.0.join("notes/.mw").exists());
+        assert!(!s.0.join("history.md").exists());
+        assert!(!s.0.join("unavailable").exists());
+    }
+}
+
+#[test]
+fn clean_dashboard_archive_cli_uses_explicit_v2_without_database() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("notes/project.md"),"---\nid: project\ndomains: [task]\ntask_active: true\n---\n## Todo\n### Do Now\n- [x] Finished\n  exact child text\n- [ ] Keep\n").unwrap();
+    s.ok(&["todos", "refresh"], None);
+    assert!(
+        !String::from_utf8(s.read("notes/dashboard.md"))
+            .unwrap()
+            .contains("<!--")
+    );
+    let snapshot = s.snapshot();
+    let task = &snapshot["items"][0];
+    let plan = s
+        .ok(
+            &[
+                "todos",
+                "archive",
+                "plan",
+                "--id",
+                task["id"].as_str().unwrap(),
+                "--expected-revision",
+                task["sourceRevision"].as_str().unwrap(),
+                "--archive-path",
+                "notes/history.md",
+                "--json",
+            ],
+            None,
+        )
+        .stdout;
+    let value: Value = serde_json::from_slice(&plan).unwrap();
+    assert_eq!(value["schemaVersion"], "2");
+    assert!(serde_json::from_value::<mw_notes::ArchivePlan>(value.clone()).is_err());
+    let result: Value = serde_json::from_slice(
+        &s.ok(&["todos", "archive", "commit", "--plan", "-"], Some(&plan))
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(result["schemaVersion"], "2");
+    assert_eq!(result["sourcePruned"], true);
+    assert!(
+        String::from_utf8(s.read("notes/history.md"))
+            .unwrap()
+            .contains("  exact child text")
+    );
+    assert!(
+        !String::from_utf8(s.read("notes/project.md"))
+            .unwrap()
+            .contains("Finished")
+    );
+    let source = s.read("notes/project.md");
+    let inspection = s
+        .ok(
+            &[
+                "todos",
+                "archive",
+                "inspect",
+                "--archive-path",
+                "notes/history.md",
+                "--operation-id",
+                value["operation"]["operationId"].as_str().unwrap(),
+                "--json",
+            ],
+            None,
+        )
+        .stdout;
+    let result: Value = serde_json::from_slice(
+        &s.ok(
+            &["todos", "archive", "recover", "--inspection", "-"],
+            Some(&inspection),
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(result["sourcePruned"], false);
+    assert_eq!(s.read("notes/project.md"), source);
+    assert!(!s.0.join("unavailable").exists());
+}
+
+#[test]
+fn archive_v2_can_initialize_an_absent_dashboard_with_an_external_destination() {
+    let s = Sandbox::new();
+    fs::write(s.0.join("notes/project.md"),"---\nid: project\ndomains: [task]\ntask_active: true\n---\n## Todo\n### Do Now\n- [x] Finished\n").unwrap();
+    let snapshot = s.snapshot();
+    let task = &snapshot["items"][0];
+    let plan = s
+        .ok(
+            &[
+                "todos",
+                "archive",
+                "plan",
+                "--id",
+                task["id"].as_str().unwrap(),
+                "--expected-revision",
+                task["sourceRevision"].as_str().unwrap(),
+                "--archive-path",
+                "external-history.md",
+                "--json",
+            ],
+            None,
+        )
+        .stdout;
+    assert!(!s.0.join("notes/dashboard.md").exists());
+    s.ok(&["todos", "archive", "commit", "--plan", "-"], Some(&plan));
+    assert!(s.0.join("external-history.md").is_file());
+    assert!(s.0.join("notes/.dashboard.md.mw.json").is_file());
+    assert!(
+        !String::from_utf8(s.read("notes/dashboard.md"))
+            .unwrap()
+            .contains("<!--")
+    );
+    s.ok(
+        &[
+            "todos",
+            "dashboard",
+            "recover",
+            "--json",
+            "--archive-path",
+            "external-history.md",
+        ],
+        None,
+    );
+    assert!(!s.0.join("unavailable").exists());
+}
+
+#[test]
 fn capture_uses_configured_inbox_without_database_and_retries_once() {
     let s = Sandbox::new();
     let args = ["todos", "add", "Call dentist", "--capture-id", ID, "--json"];
@@ -338,7 +678,7 @@ fn migration_is_explicit_backed_up_and_leaves_completed_tasks_for_later_archive(
 }
 
 #[test]
-fn legacy_dashboard_upgrade_requires_checked_opt_in_and_preserves_backups() {
+fn unversioned_dashboard_bootstrap_requires_opt_in_and_preserves_backups() {
     let s = Sandbox::new();
     fs::write(s.0.join("notes/project.md"), LEGACY_SOURCE).unwrap();
     fs::write(s.0.join("notes/dashboard.md"), LEGACY_DASHBOARD).unwrap();
@@ -377,11 +717,45 @@ fn legacy_dashboard_upgrade_requires_checked_opt_in_and_preserves_backups() {
         LEGACY_SOURCE.as_bytes()
     );
     let dashboard = String::from_utf8(s.read("notes/dashboard.md")).unwrap();
-    assert!(dashboard.starts_with("---\nid: dashboard\ntags: [preserve]\n---\n"));
+    assert!(dashboard.contains("tags: [preserve]"));
     assert!(dashboard.contains("<!-- mw-dashboard:v1 -->"));
-    assert!(dashboard.contains("- [ ] Work <!-- mw-dashboard:v1:"));
+    assert!(
+        dashboard
+            .lines()
+            .any(|line| line.starts_with("- [ ] Work <!-- mw-dashboard:v1:")
+                && line.ends_with(" --> [[project]]"))
+    );
+    assert!(!s.0.join("notes/.dashboard.md.mw.json").exists());
     assert_eq!(s.snapshot()["items"][0]["todoSection"], "Do Now");
+    assert_eq!(
+        String::from_utf8(s.read("notes/project.md")).unwrap(),
+        LEGACY_SOURCE
+            .replace("task-index", "task")
+            .replace("### Next", "### Do Now")
+            .replace("### Waiting", "### Blocked")
+    );
     s.ok(&["todos", "refresh"], None);
+    let conversion = s
+        .ok(
+            &[
+                "todos",
+                "dashboard",
+                "plan",
+                "--external-v1-archives-reviewed",
+                "--json",
+            ],
+            None,
+        )
+        .stdout;
+    s.ok(
+        &["todos", "dashboard", "commit", "--plan", "-"],
+        Some(&conversion),
+    );
+    let clean = String::from_utf8(s.read("notes/dashboard.md")).unwrap();
+    assert!(!clean.contains("<!--"));
+    assert!(clean.contains("tags: [preserve]"));
+    assert!(clean.contains("- [ ] Work [[project]]"));
+    assert!(s.0.join("notes/.dashboard.md.mw.json").is_file());
     assert!(!s.0.join("unavailable").exists());
 }
 

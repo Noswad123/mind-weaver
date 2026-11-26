@@ -3,6 +3,8 @@ pub mod archive;
 pub mod capture;
 mod layout;
 pub mod migration;
+pub mod projection;
+pub mod publication;
 #[cfg(test)]
 mod tests;
 use super::*;
@@ -175,7 +177,10 @@ impl Lock {
         let dir = root.join(".mw");
         match fs::create_dir(&dir) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&dir)
+                        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) => {}
             Err(e) => return Err(e),
         }
         let path = dir.join("todos.lock");
@@ -227,6 +232,16 @@ impl Snapshot {
         Ok(())
     }
     fn prepare(&self, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
+        #[cfg(unix)]
+        if self.bytes.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            if fs::symlink_metadata(&self.path)?.nlink() != 1 {
+                return Err(invalid(format!(
+                    "hardlinked file refused: {}",
+                    self.path.display()
+                )));
+            }
+        }
         let parent = self
             .path
             .parent()
@@ -242,7 +257,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Baseline {
     task_id: String,
@@ -422,44 +437,18 @@ fn reject_dashboard_source(
 
 fn commit(
     source: Option<(&Snapshot, &[u8])>,
-    dashboard: &Snapshot,
-    projection: &[u8],
+    dashboard: &projection::Dashboard,
+    projection: &projection::Bundle,
 ) -> io::Result<()> {
     if source.is_some_and(|(s, _)| {
-        s.path == dashboard.path
+        s.path == dashboard.snapshot.path
             || (fs::canonicalize(&s.path).ok().is_some()
-                && fs::canonicalize(&s.path).ok() == fs::canonicalize(&dashboard.path).ok())
+                && fs::canonicalize(&s.path).ok()
+                    == fs::canonicalize(&dashboard.snapshot.path).ok())
     }) {
         return Err(invalid("dashboard must not also be a task source"));
     }
-    let temp = dashboard.prepare(projection)?;
-    let source_temp = source
-        .map(|(snapshot, bytes)| snapshot.prepare(bytes))
-        .transpose()?;
-    checkpoint("before-commit");
-    dashboard.recheck()?;
-    if let Some((snapshot, _)) = source {
-        snapshot.recheck()?;
-        source_temp
-            .ok_or_else(|| invalid("source preparation missing"))?
-            .persist(&snapshot.path)
-            .map_err(|e| e.error)?;
-        checkpoint("source-committed");
-        let projection_result = dashboard.recheck().and_then(|()| {
-            temp.persist(&dashboard.path)
-                .map(|_| ())
-                .map_err(|e| e.error)
-        });
-        if let Err(e) = projection_result {
-            return Err(invalid(format!(
-                "source committed; dashboard projection NOT updated: {e}; blind retry is unsafe; inspect source and dashboard"
-            )));
-        }
-    } else {
-        dashboard.recheck()?;
-        temp.persist(&dashboard.path).map_err(|e| e.error)?;
-    }
-    Ok(())
+    dashboard.publish(&source.into_iter().collect::<Vec<_>>(), projection)
 }
 
 pub(super) fn project(
@@ -469,15 +458,17 @@ pub(super) fn project(
     discard: bool,
 ) -> io::Result<SyncStats> {
     let _lock = Lock::acquire(root)?;
-    let dashboard = Snapshot::read(path)?;
-    let rows = dashboard_rows(&dashboard, discard)?;
+    let _dashboard_lock = publication::DashboardLock::acquire(path)?;
+    publication::ensure_idle(path)?;
+    let dashboard = projection::Dashboard::load_with_reset(root, path, discard)?;
+    let rows = dashboard.rows(discard)?;
     if !sync && pending(&rows) {
         return Err(invalid(
             "pending dashboard checkbox edits; sync them or explicitly refresh --discard-dashboard-edits",
         ));
     }
     let (mut todos, mut stats, snapshots) = scan_task_snapshots(root)?;
-    reject_dashboard_source(root, &dashboard, &snapshots)?;
+    reject_dashboard_source(root, &dashboard.snapshot, &snapshots)?;
     let mut changes = Vec::new();
     let mut paths = BTreeSet::new();
     for (b, done) in rows {
@@ -527,7 +518,14 @@ pub(super) fn project(
     } else {
         None
     };
-    let projection = render(&todos, &dashboard)?;
+    let projection = dashboard.render(&todos)?;
+    if discard {
+        projection::backup(
+            &fs::canonicalize(root)?,
+            &dashboard.snapshot,
+            &dashboard.sidecar,
+        )?;
+    }
     commit(
         source.as_ref().map(|(s, text)| (s, text.as_bytes())),
         &dashboard,
@@ -571,10 +569,12 @@ fn mutate(
             "dashboard path is required for guarded mutation preflight",
         ));
     }
-    let dashboard = Snapshot::read(dashboard_path)?;
+    let _dashboard_lock = publication::DashboardLock::acquire(dashboard_path)?;
+    publication::ensure_idle(dashboard_path)?;
+    let dashboard = projection::Dashboard::load(root, dashboard_path)?;
     let (todos, _, snapshots) = scan_task_snapshots(root)?;
     checkpoint("after-scan");
-    reject_dashboard_source(root, &dashboard, &snapshots)?;
+    reject_dashboard_source(root, &dashboard.snapshot, &snapshots)?;
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     for id in ids {
@@ -601,7 +601,7 @@ fn mutate(
     let original = &snapshots[&rel];
     check_revision(original, expected)?;
     let source = source_snapshot(root, &rel, original)?;
-    if pending(&dashboard_rows(&dashboard, false)?) {
+    if pending(&dashboard.rows(false)?) {
         return Err(invalid(
             "pending dashboard checkbox edits; sync or explicitly discard them before direct mutation",
         ));
@@ -692,7 +692,7 @@ fn mutate(
         .filter(|t| t.source_path == rel && orders.contains(&t.order))
         .cloned()
         .collect();
-    let projection = render(&planned, &dashboard)?;
+    let projection = dashboard.render(&planned)?;
     commit(Some((&source, updated.as_bytes())), &dashboard, &projection)?;
     Ok(result)
 }

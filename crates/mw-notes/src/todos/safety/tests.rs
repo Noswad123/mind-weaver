@@ -10,6 +10,8 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let note = root.path().join("tasks.md");
         let dashboard = root.path().join("dashboard.md");
+        // These are the retained inline V1 protocol regression tests.
+        fs::write(&dashboard, format!("{HEADER}\n")).unwrap();
         fs::write(&note, format!("---\nid: source\ndomains: [task]\ntask_active: true\n---\n## Todo\n### Do Now\n{tasks}")).unwrap();
         Self {
             root,

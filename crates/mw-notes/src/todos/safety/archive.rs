@@ -1,6 +1,7 @@
 //! Checked copy-first archive. Digests detect edits, not malicious forgery; recheck/rename is not CAS.
 use super::*;
 use serde::{Deserialize, Serialize};
+pub mod v2;
 
 const MAX_TASKS: usize = 256;
 const MAX_SOURCE: usize = 8 * 1024 * 1024;
@@ -219,6 +220,15 @@ struct Ledger {
 /// Migration must not strand an operation which still needs its original source bytes.
 /// Keep ledger validation here so callers cannot accidentally accept weaker framing.
 pub(super) fn ensure_completed_ledger(path: &Path) -> io::Result<()> {
+    // A managed ledger may be nested anywhere below its configured notes root.
+    // Do not let another dashboard consume history while that root retains intent.
+    for parent in path.parent().into_iter().flat_map(Path::ancestors) {
+        publication::ensure_root_idle(parent)?;
+    }
+    let snapshot = checked(path)?;
+    if v2::is_v2(&snapshot) {
+        return v2::validate_ledger(&snapshot);
+    }
     let ledger = Ledger::read(&checked(path)?)?;
     if ledger.records.is_empty() {
         return Err(invalid(
@@ -240,6 +250,7 @@ pub(super) fn ensure_completed_ledger(path: &Path) -> io::Result<()> {
 /// Managed history inside the notes root retains capture IDs after archival.
 /// Removing/moving that history outside the root removes this deduplication evidence.
 pub(super) fn archived_stable_ids(root: &Path) -> io::Result<BTreeSet<String>> {
+    publication::ensure_root_idle(root)?;
     let mut ids = BTreeSet::new();
     for path in walk_markdown_files(root)? {
         let snapshot = checked(&path)?;
@@ -249,6 +260,10 @@ pub(super) fn archived_stable_ids(root: &Path) -> io::Result<BTreeSet<String>> {
             .ok_or_else(|| invalid("archive source disappeared"))?;
         let text = std::str::from_utf8(bytes).map_err(|_| invalid("notes source is not UTF-8"))?;
         if !is_managed_archive_document(text) {
+            continue;
+        }
+        if v2::is_v2(&snapshot) {
+            ids.extend(v2::archived_ids(&snapshot)?);
             continue;
         }
         let ledger = Ledger::read(&snapshot)?;
@@ -314,8 +329,10 @@ fn state(s: &Snapshot) -> String {
         .map(revision)
         .unwrap_or_else(|| "absent".into())
 }
-fn clean(dashboard: &Snapshot) -> io::Result<()> {
-    if pending(&dashboard_rows(dashboard, false)?) {
+fn clean(root: &Path, dashboard: &Snapshot) -> io::Result<()> {
+    publication::ensure_root_idle(root)?;
+    publication::ensure_idle(&dashboard.path)?;
+    if pending(&projection::Dashboard::load(root, &dashboard.path)?.rows(false)?) {
         return Err(invalid("pending dashboard checkbox edits; archive refused"));
     }
     Ok(())
@@ -620,22 +637,26 @@ fn archive_scan(
 }
 
 fn archive_projection(
+    root: &Path,
     todos: &[TaskIndexTodo],
     dashboard: &Snapshot,
     recovery: bool,
 ) -> io::Result<Vec<u8>> {
-    if !recovery {
-        return render(todos, dashboard);
-    }
     // Keep historical context intact for receipt/survivor proofs. Only projection selects Next
     // as today's Do Now; source bytes and the frozen receipt are never migrated here.
     let mut projected = todos.to_vec();
     for task in &mut projected {
-        if task.todo_section == "Next" {
+        if recovery && task.todo_section == "Next" {
             task.todo_section = "Do Now".into();
         }
     }
-    render(&projected, dashboard)
+    let mut loaded = projection::Dashboard::load(root, &dashboard.path)?;
+    if loaded.sidecar.bytes.is_some() {
+        return Err(invalid("archive V1 cannot publish a manifest target"));
+    }
+    dashboard.recheck()?;
+    loaded.legacy = true;
+    Ok(loaded.render(&projected)?.markdown)
 }
 
 fn prove_survivors(
@@ -723,6 +744,40 @@ fn prepare(
     op: &str,
     recovery: Option<&ArchivePlan>,
 ) -> io::Result<Prepared> {
+    prepare_impl(
+        root,
+        dashboard_path,
+        archive_path,
+        ids,
+        expected,
+        op,
+        recovery,
+        false,
+    )
+}
+
+fn prepare_source_v2(
+    root: &Path,
+    dashboard: &Path,
+    archive: &Path,
+    ids: &[String],
+    expected: &str,
+    op: &str,
+) -> io::Result<Prepared> {
+    prepare_impl(root, dashboard, archive, ids, expected, op, None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_impl(
+    root: &Path,
+    dashboard_path: &Path,
+    archive_path: &Path,
+    ids: &[String],
+    expected: &str,
+    op: &str,
+    recovery: Option<&ArchivePlan>,
+    sidecar_aware: bool,
+) -> io::Result<Prepared> {
     if ids.is_empty() || ids.len() > MAX_TASKS || !valid_hex(op, 32) {
         return Err(invalid(
             "archive requires 1..256 explicit IDs and a valid operation ID",
@@ -735,9 +790,16 @@ fn prepare(
         return Err(invalid("archive aliases dashboard"));
     }
     let dashboard = checked(&dashboard_path)?;
-    clean(&dashboard)?;
+    clean(&root, &dashboard)?;
     let archive = checked(&archive_path)?;
-    let ledger = Ledger::read(&archive)?;
+    let ledger = if sidecar_aware {
+        Ledger {
+            prefix: Vec::new(),
+            records: Vec::new(),
+        }
+    } else {
+        Ledger::read(&archive)?
+    };
     if recovery.is_none() && ledger.records.len() >= MAX_RECORDS {
         return Err(invalid(
             "ledger exceeds 256 operation limit; select a new archive artifact",
@@ -844,7 +906,11 @@ fn prepare(
         &post,
         &items,
     )?;
-    let projection = archive_projection(&survivors, &dashboard, recovery.is_some())?;
+    let projection = if sidecar_aware {
+        Vec::new()
+    } else {
+        archive_projection(&root, &survivors, &dashboard, recovery.is_some())?
+    };
     let plan = ArchivePlan {
         schema_version: "1".into(),
         kind: "task-archive-plan".into(),
@@ -892,6 +958,12 @@ pub fn plan_archive(
     ids: &[String],
     expected: &str,
 ) -> io::Result<ArchivePlan> {
+    let loaded = projection::Dashboard::load(root.as_ref(), dashboard.as_ref())?;
+    if !loaded.legacy && loaded.snapshot.bytes.is_some() {
+        return Err(invalid(
+            "clean dashboards require archive V2; use the CLI archive plan or plan_archive_v2; V1 cannot authorize sidecar writes",
+        ));
+    }
     Ok(prepare(
         root.as_ref(),
         dashboard.as_ref(),
@@ -904,18 +976,21 @@ pub fn plan_archive(
     .plan)
 }
 
-struct DestinationLock(PathBuf);
+pub(super) struct DestinationLock(PathBuf);
 impl Drop for DestinationLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
-fn locks(root: &Path, archive: &Path) -> io::Result<(Lock, DestinationLock)> {
-    let path = archive.with_file_name(format!(
-        ".{}.mw-archive.lock",
-        archive.file_name().unwrap().to_string_lossy()
-    ));
-    let acquire = || -> io::Result<DestinationLock> {
+impl DestinationLock {
+    fn path(archive: &Path) -> PathBuf {
+        archive.with_file_name(format!(
+            ".{}.mw-archive.lock",
+            archive.file_name().unwrap().to_string_lossy()
+        ))
+    }
+    pub(super) fn acquire(archive: &Path) -> io::Result<Self> {
+        let path = Self::path(archive);
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -926,15 +1001,19 @@ fn locks(root: &Path, archive: &Path) -> io::Result<(Lock, DestinationLock)> {
                     path.display()
                 ))
             })?;
-        let guard = DestinationLock(path.clone());
+        let guard = DestinationLock(path);
         writeln!(file, "pid={}", std::process::id())?;
+        file.sync_all()?;
         Ok(guard)
-    };
+    }
+}
+fn locks(root: &Path, archive: &Path) -> io::Result<(Lock, DestinationLock)> {
+    let path = DestinationLock::path(archive);
     if root.join(".mw/todos.lock") < path {
         let a = Lock::acquire(root)?;
-        Ok((a, acquire()?))
+        Ok((a, DestinationLock::acquire(archive)?))
     } else {
-        let b = acquire()?;
+        let b = DestinationLock::acquire(archive)?;
         Ok((Lock::acquire(root)?, b))
     }
 }
@@ -948,14 +1027,21 @@ fn configured(root: &Path, dashboard: &Path, p: &ArchivePlan) -> io::Result<()> 
             "archive receipt/plan does not match configured canonical notes root, dashboard, or destination",
         ));
     }
+    if Snapshot::read(&projection::sidecar_path(&destination(dashboard)?))?
+        .bytes
+        .is_some()
+    {
+        return Err(invalid(
+            "archive V1 cannot write a sidecar-aware dashboard; use archive V2; historical V1 recovery requires its original inline dashboard context",
+        ));
+    }
     Ok(())
 }
 fn publish(snapshot: &Snapshot, bytes: &[u8]) -> io::Result<Snapshot> {
     let temp = snapshot.prepare(bytes)?;
     checked(&snapshot.path)?;
     snapshot.recheck()?;
-    temp.persist(&snapshot.path).map_err(|e| e.error)?;
-    let next = checked(&snapshot.path)?;
+    let next = publication::persist_prepared(snapshot, temp, bytes)?;
     if next.bytes.as_deref() != Some(bytes) {
         return Err(invalid("published bytes changed externally"));
     }
@@ -994,6 +1080,7 @@ pub fn commit_archive(
     let dashboard = dashboard.as_ref();
     configured(root, dashboard, plan)?;
     let _locks = locks(Path::new(&plan.notes_dir), Path::new(&plan.archive_path))?;
+    let _dashboard_lock = publication::DashboardLock::acquire(Path::new(&plan.dashboard_path))?;
     let ids: Vec<_> = plan.items.iter().map(|i| i.task.id.clone()).collect();
     let p = prepare(
         root,
@@ -1037,7 +1124,7 @@ pub fn commit_archive(
     p.archive.recheck()?;
     p.source.recheck()?;
     p.dashboard.recheck()?;
-    archive_temp.persist(&p.archive.path).map_err(|e| e.error)?;
+    publication::persist_prepared(&p.archive, archive_temp, &archive_bytes)?;
     let mut durable = "archiveCopied";
     let result = (|| {
         checkpoint("archive-copy-published");
@@ -1053,7 +1140,7 @@ pub fn commit_archive(
         checked(&p.source.path)?;
         p.source.recheck()?;
         p.dashboard.recheck()?;
-        source_temp.persist(&p.source.path).map_err(|e| e.error)?;
+        publication::persist_prepared(&p.source, source_temp, &p.post)?;
         checkpoint("archive-source-pruned");
         let source = checked(&p.source.path)?;
         if source.bytes.as_deref() != Some(&p.post) {
@@ -1066,9 +1153,7 @@ pub fn commit_archive(
         source.recheck()?;
         archive.recheck()?;
         p.dashboard.recheck()?;
-        projection_temp
-            .persist(&p.dashboard.path)
-            .map_err(|e| e.error)?;
+        publication::persist_prepared(&p.dashboard, projection_temp, &p.projection)?;
         checkpoint("archive-projection-published");
         source.recheck()?;
         let projected = checked(&p.dashboard.path)?;
@@ -1148,13 +1233,13 @@ pub fn inspect_archive(
     let mut blocked = None;
     let mut projection_status = "blocked";
     let mut next = "none";
-    if let Err(e) = clean(&dashboard) {
+    if let Err(e) = clean(Path::new(&p.notes_dir), &dashboard) {
         blocked = Some(e.to_string());
     } else if source_state == "post" {
         match archive_scan(Path::new(&p.notes_dir), Some(p), None, true).and_then(
             |(todos, _, sources)| {
                 reject_dashboard_source(Path::new(&p.notes_dir), &dashboard, &sources)?;
-                archive_projection(&todos, &dashboard, true)
+                archive_projection(Path::new(&p.notes_dir), &todos, &dashboard, true)
             },
         ) {
             Ok(bytes) => {
@@ -1238,6 +1323,7 @@ pub fn recover_archive(
     let p = &observed.plan;
     configured(root.as_ref(), dashboard.as_ref(), p)?;
     let _locks = locks(Path::new(&p.notes_dir), Path::new(&p.archive_path))?;
+    let _dashboard_lock = publication::DashboardLock::acquire(Path::new(&p.dashboard_path))?;
     let current = inspect_archive(root, dashboard, &p.archive_path, &p.operation_id)?;
     if current != *observed {
         return Err(invalid(
@@ -1283,9 +1369,7 @@ pub fn recover_archive(
             archive.recheck()?;
             dashboard.recheck()?;
             prepared.source.recheck()?;
-            source_temp
-                .persist(&prepared.source.path)
-                .map_err(|e| e.error)?;
+            publication::persist_prepared(&prepared.source, source_temp, &prepared.post)?;
             pruned = true;
             checkpoint("archive-recovery-source-pruned");
             let source = checked(&prepared.source.path)?;
@@ -1297,7 +1381,7 @@ pub fn recover_archive(
             // Never resolve the old IDs in the post-state: positional IDs may now name survivors.
             let source = checked(&Path::new(&p.notes_dir).join(&p.source_path))?;
             let todos = archive_scan(Path::new(&p.notes_dir), Some(p), None, true)?.0;
-            let projection = archive_projection(&todos, &dashboard, true)?;
+            let projection = archive_projection(Path::new(&p.notes_dir), &todos, &dashboard, true)?;
             let temp = dashboard.prepare(&projection)?;
             (source, projection, temp)
         };
@@ -1315,9 +1399,7 @@ pub fn recover_archive(
         if updated {
             checked(&dashboard.path)?;
             dashboard.recheck()?;
-            projection_temp
-                .persist(&dashboard.path)
-                .map_err(|e| e.error)?;
+            publication::persist_prepared(&dashboard, projection_temp, &projection)?;
             dashboard = checked(&dashboard.path)?;
             if dashboard.bytes.as_deref() != Some(&projection) {
                 return Err(invalid("projection changed after recovery publication"));

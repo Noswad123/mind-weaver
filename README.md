@@ -189,14 +189,15 @@ pipeline.
 
 ### Local task workflow
 
-**Local cutover DONE — 2026-10-30:** The installed Rust CLI, live Neovim integration,
-and reviewed real-source migration are operational. The migration changed 12 sources
-plus the dashboard; a subsequent default plan proposes zero changes with no blockers.
+**Historical source-vocabulary cutover — 2026-10-30:** The Rust CLI, Neovim integration,
+and reviewed real-source migration were deployed. The migration changed 12 sources
+plus the dashboard; the subsequent default plan proposed zero changes with no blockers.
 Rust supports canonical `domains: [task]`
 sources, configured-Inbox capture, explicit completion/reopening, and backed-up migration tooling. Active
 sources still require `task_active: true`; domain membership alone is insufficient.
 Use `## Todo` with `### Do Now`, `### Inbox`, and `### Blocked`. Only Do Now projects
-onto the dashboard. Legacy active domains/headings are rejected with migration
+onto the dashboard. This historical record does not imply live clean-dashboard
+conversion or deployment of sidecar-aware editor clients. Legacy active domains/headings are rejected with migration
 guidance, not supported as runtime aliases. Six backed-up preparatory repairs preceded
 the successful cutover. Neovim capture is one prompt without metadata; Done/Reopen
 pickers carry observed revisions. Mappings: `<leader>nc` capture, `<leader>nx` done,
@@ -225,15 +226,54 @@ cutover, rather than silently discarding them. Migration backs up to
 are not an atomic rollback. See [API, data flow, and edge cases](docs/cli.md#local-task-workflow).
 For an unversioned generated dashboard, `migrate plan --bootstrap-legacy-dashboard`
 offers a source-checked upgrade: every existing row must match exactly, including
-checkbox state. It never downgrades a damaged versioned dashboard or discards edits.
+checkbox state. This is only for genuinely unversioned dashboards without a
+sidecar or `mw_dashboard_generation`; it cannot adopt checkboxes after a clean
+dashboard loses its manifest. It publishes checked inline V1 state, not an
+implicit clean-format conversion, and never discards edits.
 
-The live snapshot contains 11 tasks (7 Do Now, 4 Inbox), none completed or stably
-identified; migration does not assign existing task IDs. Real review sync passes.
+The cutover snapshot contained 11 tasks (7 Do Now, 4 Inbox), none completed or stably
+identified; migration does not assign existing task IDs. Its real review sync passed.
 Global `notes validate --all` still fails on a pre-existing duplicate
 `work-reinvention-pm-enablement` ID; this is **not** an all-validation-passed result.
 No broad ingestion, database refresh, or registry rewrite ran; DB-cached note queries
 may retain old metadata until a deliberate refresh. See the roadmap's
 [cutover record and coordinated rollback guidance](docs/todo-workflow-roadmap.md#completed-local-cutover-2026-10-30).
+
+#### Clean dashboard and portable baseline
+
+New absent dashboards default to ordinary Markdown with no inline protocol
+comments, plus essential adjacent `.dashboard.md.mw.json` synchronization state.
+Track and transport **both files together** in Git; the manifest is not a cache
+that can safely be reconstructed while checkbox intent is pending. The reserved
+YAML `mw_dashboard_generation` token binds the pair before checkbox reads; other
+frontmatter is editable. Existing inline dashboards stay inline until explicit
+conversion. Building, installing, or publishing a binary never migrates live notes.
+
+Start with `mw todos dashboard plan --json` for a read-only preview. Inline
+conversion commit requires explicit external-V1 archive review confirmation via
+`plan --external-v1-archives-reviewed`, optionally with repeated `--archive-path
+PATH` observations. Complete historical external V1 operations first. Root-managed
+archives are checked automatically; arbitrary unlisted external destinations
+cannot be discovered. Use an updated CLI with those review switches, save the
+successful plan to a user-selected disk-backed file, and review it before
+`mw todos dashboard commit --plan - < /absolute/path/to/approved-plan.json`.
+Keep the returned backup evidence; notes `.mw` is currently ignored.
+
+Checked checkbox writeback remains one-source bounded. Duplicate visible rows
+may render but pending changes in a duplicate group are rejected until sources
+are disambiguated. Missing/mismatched manifests fail closed, not silent baseline
+adoption. Canonical absolute root/dashboard bindings allow same-path clones;
+different-path relocation requires reconciling intent and an explicit backed-up
+reset. Per-file atomic replacement is not a multi-file transaction or external
+editor compare-and-swap. Root-local `.mw/publication.json` plus adjacent publication
+intent support exact-state recovery via `mw todos dashboard recover --json`, with
+the original `--archive-path PATH` for an external archive journal. Preserve unknown
+external edits; do not blindly retry, remove intent, or steal locks.
+
+Coordinate engine, watcher, and client rollout before conversion: arbitrary old
+binaries can still overwrite clean state through explicit discard. See the
+[sidecar guide](docs/dashboard-sidecar.md) for reviewed backup/recovery examples
+and the [format CLI contract](docs/cli.md#dashboard-formats-and-conversion).
 
 Completion and logging are separate. Recommend an explicit daily review action to
 select completed tasks for checked archival; there is **no automatic archive** and
@@ -245,8 +285,13 @@ mw todos archive commit --plan - < reviewed-archive.json
 ```
 
 Review plans before commit; partial failures require checked inspect/recover, not
-blind retries. Frozen V1 histories and receipt-bound historical recovery remain
-supported without legacy runtime aliases. See the [checked archive contract](docs/cli.md#checked-archive).
+blind retries. Inline dashboards retain the frozen V1 workflow and historical
+ledgers; clean dashboards require a distinct V2 ledger, not rewriting V1 history.
+V2 uses copy/completed receipt phases and strict publication/inspection recovery.
+Clients must version-dispatch plans, inspections, and results, including nested
+operations; older Neovim V1 adapters require an update before clean-format archive
+use. Adapter deployment is coordinated separately, not claimed here. See the
+[checked archive contract](docs/cli.md#checked-archive).
 `mw todos done --id ID --expected-revision HASH [--json]` and analogous `reopen`
 set completion explicitly without automatic archival. Already-matching state is a
 no-write success only after revision and dashboard checks. As with toggle/update,

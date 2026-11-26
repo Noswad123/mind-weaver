@@ -52,6 +52,9 @@
 - `mw todos update --id <todo-id> --expected-revision <sourceRevision> --priority p1 --due YYYY-MM-DD`
 - `mw todos identify --id <todo-id> --expected-revision <sourceRevision>`
 - `mw todos refresh [--discard-dashboard-edits]`
+- `mw todos dashboard plan [--external-v1-archives-reviewed] [--archive-path PATH ...] --json`
+- `mw todos dashboard commit --plan -`
+- `mw todos dashboard recover --json [--archive-path PATH]`
 - `mw todos archive plan|commit|inspect|recover` (explicit checked archive protocol)
 - `mw` / `mw tui notes` / `mw tui todos`
 
@@ -96,15 +99,15 @@ JSON fallback. Human-facing `mw config show` and `mw config path` are unchanged.
 
 ### Overview
 
-Local cutover DONE (2026-10-30): the release CLI is installed, the live Neovim
+Historical source-vocabulary cutover (2026-10-30): the release CLI was installed, the live Neovim
 integration is upgraded, and the reviewed migration of 12 real sources plus the
 dashboard succeeded (`modifiedPaths`: 13, `projectionUpdated`: true). A fresh default
 plan proposes zero changes and `blockers: []`. Six preparatory repairs preceded
 this cutover. Hive cutover, Google routing, Android
 delivery, and native widgets are not implemented by this slice.
 
-Real review sync passes (7 dashboard tasks, 1,494 Markdown files, 12 active sources).
-The snapshot has 11 tasks: 7 Do Now and 4 Inbox across 6 nonempty notes; zero completed
+That cutover recorded a passing real review sync (7 dashboard tasks, 1,494 Markdown files, 12 active sources).
+The recorded snapshot had 11 tasks: 7 Do Now and 4 Inbox across 6 nonempty notes; zero completed
 and zero stable IDs. Migration does not assign existing task IDs. No test tasks,
 completion, or archival were performed in real notes. Global read-only
 `notes validate --all` still fails on the pre-existing duplicate ID
@@ -112,6 +115,13 @@ completion, or archival were performed in real notes. Global read-only
 `moderna/moderna-it/work-reinvention/work-reinvention-pm-enablement/{hub.md,work-reinvention-pm-enablement.md}`.
 No broad ingestion/database refresh or `.mw` registry rewrite ran; DB-cached note
 queries may retain old metadata until deliberate refresh.
+
+This historical record is not a clean-dashboard conversion or current client
+deployment claim. New absent dashboards use clean Markdown plus an essential
+adjacent manifest; existing inline dashboards remain inline until explicit
+[format conversion](#dashboard-formats-and-conversion). Building/installing or
+publishing the binary does not migrate live notes. `todos snapshot` and `config
+json` retain their V1 contracts.
 
 Active task sources require **both** `domains: [task]` and `task_active: true`.
 Domain membership alone does not enable tasks; simplifying activation is deferred.
@@ -140,7 +150,7 @@ without `--json`, output is a human-readable capture summary.
 `mw todos migrate plan [--bootstrap-legacy-dashboard] [--json]` always emits a pure-read JSON report, without
 creating locks, backups, directories, or a projection. `TaskMigrationPlan` contains
 `schemaVersion: "1"`, `kind: "task-migration-plan"`, `notesDir`, `dashboardPath`,
-`dashboardRevision`, `bootstrapLegacyDashboard` (defaults to false when omitted),
+`dashboardRevision`, `dashboardManifestRevision`, `bootstrapLegacyDashboard` (defaults to false when omitted),
 `observations` (source paths to revisions), `changes` (each
 `sourcePath`, `sourceRevision`, full `replacement`), and `blockers`.
 
@@ -156,8 +166,10 @@ It permits an unversioned generated dashboard only when every row uniquely match
 a prospective source task by source ID, exact text, Do Now ownership, area, and
 completion state. Existing rows may be a stale subset; unknown or duplicate rows,
 checkbox differences, prose/body edits, malformed metadata, and reserved protocol
-markers block the upgrade. Corrupt/versioned dashboards cannot fall back to legacy
-parsing. The plan binds the opt-in and original dashboard bytes; commit backs up
+markers block the upgrade. This fallback requires no sidecar and no reserved
+`mw_dashboard_generation` field: it cannot adopt a generated clean dashboard after
+manifest loss. Corrupt/versioned dashboards cannot fall back to legacy parsing.
+The plan binds the opt-in and original dashboard/manifest observations; commit backs up
 that dashboard and publishes its supported v1 replacement last. Dashboard-only
 upgrades also use the guarded backup/publication path.
 
@@ -169,10 +181,16 @@ revision or pending dashboard edit still fails. JSON is the updated `TaskIndexTo
 human output explicitly distinguishes done from archived. Neither command archives
 tasks or restores work already removed into a ledger.
 An already-matching no-op confirms source state, not projection freshness; after a
-source-committed/projection-failed error, inspect and explicitly refresh the clean
-dashboard rather than treating another successful `done` as projection repair.
+source-committed/projection-failed error, inspect and recover any unfinished
+publication before deliberate projection repair; another successful `done` is not
+proof of projection repair.
 
-#### Installed Neovim integration
+#### Neovim integration and rollout boundary
+
+The following describes the source-vocabulary integration recorded at the earlier
+cutover. Clean-dashboard archive use additionally requires a version-dispatching
+V2 adapter; coordinate its deployment rather than assuming old installed clients
+understand the new plan/inspection/result shapes.
 
 Capture uses one title prompt, no metadata questions, a cryptographically generated
 stable capture ID, and an engine capability probe **before any save**. Arguments use
@@ -185,9 +203,8 @@ callbacks retained by older modules.
 `MWTodoDone` / `MWTodoReopen` select tasks with their observed revisions. Successful
 completion/reopening only notifies; raw output is shown for errors/conflicts. Neither
 auto-archives. Mappings are `<leader>nc` capture, `<leader>nx` done, `<leader>nr` review,
-and `<leader>na` checked archive. The current session was hotloaded with targeted
-reloads preserving the shared ops table; no restart is needed. Future starts read the
-active source symlink. Unrelated modules and dirty dotfiles were not reset/reloaded.
+and `<leader>na` checked archive. Historical hotloading is not evidence that a
+current editor session has the sidecar-aware adapter loaded.
 
 ### Data Flow
 
@@ -222,8 +239,8 @@ directory, and backup durability; there is no automatic rollback or blind retry.
   rejected. Symlink files, destination aliases, and Unix hard-linked capture files
   are refused; excluded `.git` destinations, unfinished fences, and ambiguous Inbox
   content also block capture.
-- Capture and ordinary migration require a missing dashboard or a clean supported
-  v1 dashboard. Reviewed migration may additionally upgrade a fully source-matched
+- Capture and ordinary migration require a missing dashboard or a validated
+  supported inline/sidecar dashboard without pending edits. Reviewed migration may additionally upgrade a fully source-matched
   legacy dashboard with the explicit option above; capture never gets that bypass.
   Pending checkboxes and invalid dashboards still block them, even on capture
   retries. Preserve edits: resolve pending writeback using a compatible old
@@ -366,7 +383,68 @@ Mixed recognized metadata/prose child lines are rejected rather than losing pros
 unrecognized children are preserved. Never fetch a newer revision and blindly
 retry: inspect/query again, show the error and changes, and require a new decision.
 
-The dashboard protocol has one `<!-- mw-dashboard:v1 -->` header, a layout marker
+### Dashboard formats and conversion
+
+New absent dashboards render a clean Markdown body (`# Dashboard`, fixed focus
+headings, and `- [ ] text [[sourceID]]` rows), without inline protocol comments.
+The adjacent `.dashboard.md.mw.json` (or `.FILENAME.mw.json`) is essential
+writeback state, not a cache. Track, back up, and synchronize it with the dashboard
+in Git, including the hidden file; notes `.mw` is currently ignored.
+
+The manifest has `schemaVersion: "1"`, `kind: "dashboard-writeback"`, canonical
+`notesDir`/`dashboardPath`, `layoutRevision`, `baselineRevision`, and `rows`
+containing area plus source/task baselines. Reserved YAML
+`mw_dashboard_generation` is a quoted deterministic 32-lowercase-hex token derived
+from the serialized manifest. Its match is validated before checkbox intent is
+read. Other frontmatter remains editable. Missing, corrupt, orphaned, unsupported,
+or mismatched state fails closed: never rebuild the baseline from edited boxes.
+Visible duplicate rows may render, but a changed checkbox in a group sharing area,
+text, and source link is rejected until the sources are disambiguated.
+
+The canonical absolute bindings allow same-path clones to carry the baseline;
+different-path relocation requires reconciliation of pending intent and an
+explicit backed-up reset. There is no silent rebind or effortless relocation.
+Existing supported inline dashboards remain inline until deliberate conversion:
+
+```sh
+mw todos dashboard plan --json
+mw todos dashboard plan --external-v1-archives-reviewed --archive-path /absolute/historical-v1.md --json
+mw todos dashboard commit --plan - < /absolute/disk-backed/review/approved-dashboard-plan.json
+mw todos dashboard recover --json
+mw todos dashboard recover --json --archive-path /absolute/reviewed-external-ledger.md
+```
+
+`plan` is read-only JSON. It binds dashboard/manifest/source revisions and proposed
+Markdown/manifest, plus `externalV1ArchivesReviewed`, `externalArchiveObservations`,
+and `externalV1ArchivePolicy`. The default inline conversion plan is preview-only:
+commit requires explicit historical external-V1 review confirmation. Complete all
+known V1 operations first, including external destinations; root-managed ledgers
+are checked automatically and optional repeated `--archive-path PATH` arguments
+add exact completion/hash observations. Unlisted historical external destinations
+cannot be discovered, and the confirmation is an operator attestation, not a
+claim of complete scanning. Repeated `--archive-path` requires
+`--external-v1-archives-reviewed`; that branch calls
+`DashboardPlan::plan_with_archive_review`. Older builds may support only the
+default preview. Do not hand-edit confirmation fields to bypass review.
+
+Save the successful plan to a new user-selected filename on verified disk-backed
+storage, review paths, proposed files, and observations, then commit that saved
+JSON via stdin. Never pipe an unreviewed fresh plan into commit. Commit compares
+the rederived plan, rechecks observations, backs up existing files/absence states
+under `<notesRoot>/.mw/dashboard-backup-*`, and reports `backupPath`. Keep that
+evidence separately because `.mw` is ignored. Conversion does not alter source
+task content or rewrite V1 ledgers. Recover is a **mutating roll-forward**, not a
+preview; an external archive journal requires its original explicit destination.
+
+Coordinate compatible engines, watchers, and editor clients before conversion.
+Arbitrary old binaries can overwrite clean state via explicit discard; the
+task-safety-v1 flag alone does not prove sidecar/V2 capability. See the
+[sidecar guide](dashboard-sidecar.md) for reviewed backup/recovery examples and
+full V2 status contracts.
+
+#### Historical inline V1 dashboard format (still supported)
+
+The inline V1 dashboard protocol has one `<!-- mw-dashboard:v1 -->` header, a layout marker
 immediately after it (ignoring blank lines), and a per-checkbox
 `<!-- mw-dashboard:v1:<hex> -->` immediately before its trailing visible
 `[[sourceID]]` link. Hex encodes a JSON object with exactly `taskId`, `sourcePath`,
@@ -398,17 +476,19 @@ envelope or in `TaskIndexTodo`; those endpoint shapes are unchanged.
 Task areas remain source-authoritative: dashboard row movement is not an area
 writeback, and regeneration uses current source grouping.
 
-The dashboard body accepts only the generated header, `# Dashboard`, the fixed
+The inline V1 dashboard body accepts only the generated header, `# Dashboard`, the fixed
 focus-area headings in their generated order, blank lines, and baseline-bearing
 checkbox rows under those headings. A header-only empty dashboard is also valid.
 Prose, custom headings, incomplete/reordered headings, and other unsupported body
 edits are rejected by sync, refresh, toggle, update, and identify before source
 writes, including otherwise idempotent identify calls. Explicit
 `refresh --discard-dashboard-edits` may discard the body, not metadata.
-Dashboard frontmatter is outside this body grammar and is preserved byte-for-byte,
+Inline dashboard frontmatter is outside this body grammar and is preserved byte-for-byte,
 including LF/CRLF and custom YAML literal/folded scalar values. Only column-one
 `---` fences delimit frontmatter; indented scalar content such as `  ---` does not.
 Malformed/unterminated frontmatter is an error even with explicit body discard.
+Clean dashboards use the same visible heading/row restrictions but no inline
+header or baseline comments; their reserved generation field is engine-managed.
 
 Nested checkbox tasks in active task blocks are unsupported in this slice and
 fail the entire read/scan before mutation or marker assignment. Move child tasks
@@ -434,11 +514,15 @@ validation. This engine always applies task-safety-v1 semantics, with or without
 the flag. The flag is accepted only by `todos sync`, takes no value, and does not
 add a read-capability endpoint. Toggle/update/identify already fence older engines
 through their required revision flags.
+This flag does not establish sidecar or archive V2 support and cannot protect
+against an arbitrary older binary's explicit discard path.
 
 `todos refresh` is projection-only and refuses pending checkbox edits or an
-unsupported/legacy dashboard. `todos refresh --discard-dashboard-edits` explicitly
-discards those dashboard edits or bootstraps a legacy dashboard, never writing
-sources. Missing dashboards and valid v1 empty headers may bootstrap normally.
+unsupported dashboard. Supported inline V1 dashboards stay inline.
+`todos refresh --discard-dashboard-edits` explicitly discards dashboard intent
+with a backup, never writing sources; it is a reset, not normal format conversion
+or conflict recovery. Missing dashboards default to clean pairs; valid inline V1
+empty headers remain inline.
 Direct toggle/update/identify preflight the dashboard, refuse pending edits, and
 regenerate projection only; they do not perform checkbox writeback. The configured
 dashboard parent directory must already exist. Identifying an already marked task
@@ -448,17 +532,34 @@ Mutations use a cooperative `notesRoot/.mw/todos.lock` created exclusively, with
 PID diagnostics and Drop cleanup; stale locks are never removed automatically.
 The notes root must already exist as a directory; lock acquisition never creates
 a missing notes root.
-Affected sources and dashboard are snapshotted, prepared before commit, and
+Affected sources, dashboard, and manifest are snapshotted, prepared before commit, and
 exact-byte rechecked. Replacement uses same-directory temporary files, preserving
 existing file permissions. Source/dashboard symlink files are rejected (a notes
 root or parent directory alias is allowed). This is **not true compare-and-swap**
 against non-cooperating external editors: an edit between the last check and rename
 can still race. This is also **not a cross-file transaction**. Source commit occurs
 before projection replacement. If that later step fails, the error explicitly says
-`source committed; dashboard projection NOT updated`, preserves newly observed
+`source committed; dashboard projection NOT updated` (or final publication unconfirmed), preserves newly observed
 external dashboard edits, and warns that blind retry is unsafe.
 
+Publication saves bounded exact before/after intent first to root-local
+`<notesRoot>/.mw/publication.json`, then adjacent `.dashboard.md.mw-publication.json`,
+with an adjacent `.dashboard.md.mw-publication.lock`. Unfinished root intent blocks
+switching to another dashboard to bypass recovery. Preserve both journals and
+use the original configured root/dashboard with `todos dashboard recover --json`;
+the root journal also covers interruption before the adjacent journal was saved.
+Recovery accepts only known exact ordered states, not unknown external edits,
+and never steals stale locks. Per-file replacement is not multi-file atomic.
+
 ### Checked Archive
+
+The command family below supports both archive versions. Planning chooses V1 for
+inline dashboards, V2 for clean/absent dashboards; inspection selects by ledger
+format and commit/recover select by submitted `schemaVersion`. A clean dashboard
+requires a distinct new V2 ledger (or an existing completed V2 ledger), not a
+rewrite of V1 history. V1 ledgers remain usable with the inline workflow. Clients
+must version-dispatch nested plans and full inspection/result envelopes; older
+Neovim V1 adapters need coordinated updates before V2 use.
 
 Bare `mw todos archive` is a parser error. The old library function
 `archive_completed_to_life_log(notes_dir)` remains disabled. There is no
@@ -490,7 +591,12 @@ absent or an exact supported managed ledger; arbitrary month notes cannot be
 imported. Prompt-based clients should require a literal absolute or relative path,
 not promise shell expansion.
 
-Plan JSON has exactly these fields: `schemaVersion: "1"`,
+#### Frozen V1 archive contract
+
+The following wire/phase details describe V1, not every archive response. V2 is
+described [below](#sidecar-aware-archive-v2).
+
+V1 plan JSON has exactly these fields: `schemaVersion: "1"`,
 `kind: "task-archive-plan"`, `operationId` (random 32 lowercase hex, not a task ID),
 `notesDir`, `dashboardPath`, `archivePath` (canonical identities), `sourcePath`
 (normal root-relative), `sourceId`, `sourceRevision`, `postSourceRevision`,
@@ -629,6 +735,48 @@ transaction**. A non-cooperating editor can race the last check/rename. Partial
 errors include operation ID, archive path, last confirmed durable receipt phase,
 which remaining steps are not confirmed, and an inspect/recover instruction.
 Never blindly rerun commit after a partial error.
+
+#### Sidecar-aware archive V2
+
+V2 keeps the explicit one-source completed-ID selection, raw payload preservation,
+and frozen task-context types, but wraps the V1-shaped `operation` in
+`{schemaVersion: "2", kind: "task-archive-plan", operation, manifestRevision,
+postDashboardRevision, postManifestRevision}`. Source/ledger observations remain
+inside `operation`; do not flatten this shape or treat it as a V1 plan.
+
+V2 receipts have only `archiveCopied` and `completed` phases. Journaled publication
+copies the ledger payload first, prunes the source, publishes dashboard and
+manifest, verifies all post-states, then completes the receipt. Incomplete copies
+block new appends. The original publication journal is required to finish an
+interrupted copy; old task IDs are never authority to re-prune.
+
+Inspection is `{schemaVersion: "2", kind: "task-archive-inspection", plan,
+archiveRevision, sourceRevision, dashboardRevision, manifestRevision, phase,
+sourceState, nextAction, blockedReason, projectionStatus}`. Source states are
+`pre`, `post`, `changed`, `missing`; projection statuses are `interrupted`,
+`blocked`, `pending`, `current`, `missing`, `stale`. Actions are
+`recoverPublication`, `refreshOnly`, or `none`. Always check required nullable
+`blockedReason`; `none` with a reason is blocked, not complete.
+
+An unfinished journal yields `recoverPublication`/`interrupted`: preserve evidence
+and use `todos dashboard recover --json` with the original external archive path
+when required. Copy-only receipts without that intent are blocked. Completed
+receipts permit only verified post-source projection repair (`refreshOnly`) or
+a no-write result (`none`). Pending dashboard intent, mismatched pairs, changed,
+missing, or restored pre-state sources block archive recovery. A wholly missing
+pair can be regenerated only after completed/post-source checks. Recovery compares
+the entire reviewed inspection under locks, never adopts newer observations, and
+never re-prunes from a completed receipt.
+
+V2 results are `{schemaVersion: "2", kind: "task-archive-result", operationId,
+phase: "completed", sourcePruned, projectionUpdated, archivePath, sourcePath,
+alreadyComplete, taskCount, rawByteCount, sourceRevision, archiveRevision,
+dashboardRevision, manifestRevision}`. Write booleans describe this invocation;
+already-complete recovery does not prune or publish. Canonical original bindings
+still govern inspection/recovery; portable completed history does not authorize
+relocated recovery. See [dashboard-sidecar.md](dashboard-sidecar.md) for operational
+examples and limits of compatibility/discovery. No live conversion or editor
+deployment is implied by these engine contracts.
 
 ## Indexed ID Queries
 

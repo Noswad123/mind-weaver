@@ -10,6 +10,10 @@ use regex::Regex;
 mod safety;
 mod source;
 pub(crate) use safety::archive::is_managed_archive_document;
+pub use safety::archive::v2::{
+    ArchiveInspectionV2, ArchivePlanV2, ArchiveResultV2, commit_archive_v2, inspect_archive_v2,
+    is_archive_v2, plan_archive_v2, recover_archive_v2,
+};
 pub use safety::archive::{
     ArchiveInspection, ArchiveItem, ArchivePlan, ArchiveResult, ArchiveTaskContextV1,
     ArchiveTodoMetadataV1, commit_archive, inspect_archive, plan_archive, recover_archive,
@@ -18,6 +22,14 @@ pub use safety::capture::{TaskCaptureResult, capture_task};
 pub use safety::migration::{
     TaskMigrationChange, TaskMigrationPlan, TaskMigrationResult, commit_task_migration,
     plan_task_migration, plan_task_migration_with_legacy_dashboard,
+};
+pub use safety::projection::dashboard_is_legacy;
+pub use safety::projection::{
+    DashboardCommitResult, DashboardPlan, commit_dashboard, plan_dashboard,
+};
+pub use safety::publication::{
+    DashboardRecoveryResult, recover_dashboard_publication,
+    recover_dashboard_publication_with_archive,
 };
 pub use safety::{
     identify_task_index_todo, refresh_dashboard_discarding_edits, set_task_done,
@@ -1290,9 +1302,10 @@ task_area: Action
         assert_eq!(stats.tasks_by_area.get("Code"), Some(&1));
         assert_eq!(stats.tasks_by_area.get("Action"), Some(&1));
         assert!(content.contains("# Dashboard\n\n## Code"));
-        assert!(content.contains("## Reading\n- [ ] 35% Sacred Economics <!-- mw-dashboard:v1:"));
-        assert!(content.contains("## Code\n- [ ] Draft architecture review <!-- mw-dashboard:v1:"));
-        assert!(content.contains("## Action\n- [ ] Refill water bottle <!-- mw-dashboard:v1:"));
+        assert!(content.contains("## Reading\n- [ ] 35% Sacred Economics [["));
+        assert!(content.contains("## Code\n- [ ] Draft architecture review [["));
+        assert!(content.contains("## Action\n- [ ] Refill water bottle [["));
+        assert!(!content.contains("<!--"));
     }
 
     #[test]
@@ -1327,7 +1340,7 @@ task_area: Code
         let content = fs::read_to_string(dashboard).unwrap();
 
         assert_eq!(stats.synced_tasks, 1);
-        assert!(content.contains("- [ ] Ship app fix <!-- mw-dashboard:v1:"));
+        assert!(content.contains("- [ ] Ship app fix [[productivity-beast]]"));
         assert!(!content.contains("Triage idea"));
         assert!(!content.contains("Wait for review"));
     }
@@ -1370,7 +1383,7 @@ task_area: Action
         assert_eq!(stats.source_writebacks, 1);
         assert_eq!(stats.source_files_updated, 1);
         assert!(source.contains("- [x] Ship app fix area:Code"));
-        assert!(dashboard_content.contains("## Code\n- [x] Ship app fix <!-- mw-dashboard:v1:"));
+        assert!(dashboard_content.contains("## Code\n- [x] Ship app fix [[productivity-beast]]"));
     }
 
     #[test]
@@ -1410,7 +1423,7 @@ task_area: Action
         assert!(done);
         assert!(updated.done);
         assert!(source.contains("- [x] Ship app fix area:Code"));
-        assert!(dashboard_content.contains("## Code\n- [x] Ship app fix <!-- mw-dashboard:v1:"));
+        assert!(dashboard_content.contains("## Code\n- [x] Ship app fix [[productivity-beast]]"));
     }
 
     #[test]
@@ -1464,7 +1477,7 @@ task_area: Action
         assert!(!source.contains("e:m"));
         assert!(
             dashboard_content
-                .contains("## Code\n- [ ] Ship polished app fix <!-- mw-dashboard:v1:")
+                .contains("## Code\n- [ ] Ship polished app fix [[productivity-beast]]")
         );
     }
 

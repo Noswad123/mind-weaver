@@ -35,6 +35,12 @@ impl Sandbox {
         )
         .unwrap();
         fs::write(root.join("notes/tasks.md"), "---\nid: source\ndomains: [task]\ntask_active: true\n---\n## Todo\n### Do Now\n- [ ] One\n- [ ] Two\n").unwrap();
+        // Keep the existing inline protocol regression coverage explicit.
+        fs::write(
+            root.join("notes/dashboard.md"),
+            "<!-- mw-dashboard:v1 -->\n",
+        )
+        .unwrap();
         Self { root }
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -73,6 +79,85 @@ impl Drop for Sandbox {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[test]
+fn dashboard_recovery_is_explicit_context_bound_and_unfinished_intent_blocks_writers() {
+    let s = Sandbox::new();
+    fs::remove_file(s.root.join("notes/dashboard.md")).unwrap();
+    let output = s.ok(&["todos", "dashboard", "recover", "--json"]);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result,
+        json!({"schemaVersion": "1", "recovered": false, "targetCount": 0})
+    );
+    assert!(!s.root.join("notes/dashboard.md").exists());
+    s.ok(&["todos", "sync", "--require-task-safety-v1"]);
+    let tasks = s.query();
+    let id = tasks[0]["id"].as_str().unwrap();
+    let revision = tasks[0]["sourceRevision"].as_str().unwrap();
+    let source_before = s.note();
+    let dashboard_before = s.dashboard();
+    let database_before = fs::read(s.root.join("index.db")).ok();
+    let journal = s.root.join("notes/.dashboard.md.mw-publication.json");
+    fs::write(&journal, b"corrupt intent is never disposable cache").unwrap();
+    for args in [
+        vec!["todos", "sync", "--require-task-safety-v1"],
+        vec!["todos", "refresh"],
+        vec!["todos", "refresh", "--discard-dashboard-edits"],
+        vec![
+            "todos",
+            "toggle",
+            "--id",
+            id,
+            "--expected-revision",
+            revision,
+        ],
+        vec!["todos", "done", "--id", id, "--expected-revision", revision],
+        vec![
+            "todos",
+            "identify",
+            "--id",
+            id,
+            "--expected-revision",
+            revision,
+        ],
+        vec![
+            "todos",
+            "update",
+            "--id",
+            id,
+            "--expected-revision",
+            revision,
+            "--priority",
+            "p1",
+        ],
+        vec!["todos", "migrate", "plan", "--json"],
+        vec![
+            "todos",
+            "archive",
+            "plan",
+            "--id",
+            id,
+            "--expected-revision",
+            revision,
+            "--archive-path",
+            "history.md",
+            "--json",
+        ],
+        vec!["todos", "dashboard", "recover", "--json"],
+    ] {
+        let output = s.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(s.note(), source_before);
+        assert_eq!(s.dashboard(), dashboard_before);
+        assert_eq!(
+            fs::read(&journal).unwrap(),
+            b"corrupt intent is never disposable cache"
+        );
+    }
+    assert_eq!(fs::read(s.root.join("index.db")).ok(), database_before);
 }
 
 fn fixture_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {

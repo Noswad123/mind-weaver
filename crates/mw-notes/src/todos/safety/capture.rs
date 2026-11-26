@@ -166,7 +166,8 @@ pub fn capture_task(
         ));
     }
     let source = destination(inbox_path.as_ref())?;
-    let dashboard = destination(dashboard_path.as_ref())?;
+    let dashboard_snapshot = destination(dashboard_path.as_ref())?;
+    let dashboard = projection::Dashboard::load(&root, &dashboard_snapshot.path)?;
     let relative = source
         .path
         .strip_prefix(&root)
@@ -189,22 +190,24 @@ pub fn capture_task(
             "capture Inbox must not be inside the excluded .git directory",
         ));
     }
-    if source.path == dashboard.path {
+    if source.path == dashboard.snapshot.path {
         return Err(invalid(
             "capture source and dashboard must be different files",
         ));
     }
     let _lock = Lock::acquire(&root)?;
+    let _dashboard_lock = publication::DashboardLock::acquire(&dashboard.snapshot.path)?;
+    publication::ensure_idle(&dashboard.snapshot.path)?;
     source.recheck()?;
     dashboard.recheck()?;
-    if pending(&dashboard_rows(&dashboard, false)?) {
+    if pending(&dashboard.rows(false)?) {
         return Err(invalid(
             "pending dashboard checkbox edits; sync or explicitly discard them before capture",
         ));
     }
     let (todos, _, snapshots) = scan_task_snapshots(&root)?;
     checkpoint("after-scan");
-    reject_dashboard_source(&root, &dashboard, &snapshots)?;
+    reject_dashboard_source(&root, &dashboard.snapshot, &snapshots)?;
     source.recheck()?;
     dashboard.recheck()?;
     for (rel, content) in &snapshots {
@@ -238,8 +241,10 @@ pub fn capture_task(
         }
         // Even a retry must refuse malformed/inactive destination scaffolds.
         inbox_offset(original)?;
-        let projection = render(&todos, &dashboard)?;
-        let projection_updated = dashboard.bytes.as_deref() != Some(projection.as_slice());
+        let projection = dashboard.render(&todos)?;
+        let projection_updated = dashboard.snapshot.bytes.as_deref()
+            != Some(projection.markdown.as_slice())
+            || dashboard.sidecar.bytes != projection.manifest;
         if projection_updated {
             commit(None, &dashboard, &projection).map_err(|e| {
                 invalid(format!(
@@ -346,7 +351,7 @@ pub fn capture_task(
             ));
         }
     }
-    let projection = render(&planned, &dashboard)?;
+    let projection = dashboard.render(&planned)?;
     commit(Some((&source, updated.as_bytes())), &dashboard, &projection)
         .map_err(|e| invalid(format!("capture ID {uid}: {e}; inspect source/dashboard before intentionally retrying with this same ID")))?;
     Ok(TaskCaptureResult {
@@ -682,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_source_commit_retry_repairs_projection_without_duplicate() {
+    fn partial_source_commit_requires_explicit_recovery_then_retry_is_noop() {
         let f = Fixture::new(Some(SOURCE));
         let dashboard = f.dashboard.clone();
         HOOK.with(|h| {
@@ -697,10 +702,18 @@ mod tests {
         assert!(error.contains(A) && error.contains("source committed"));
         let source = fs::read(&f.source).unwrap();
         assert!(f.capture("Task", Some(A)).is_err());
-        // Explicitly remove the conflicting projection after inspection.
+        // Recovery cannot adopt or overwrite the external edit. After reviewing it,
+        // restore the exact observed pre-state (absent) and recover explicitly.
+        assert!(publication::recover_dashboard_publication(&f.root, &f.dashboard).is_err());
         fs::remove_file(&f.dashboard).unwrap();
+        assert!(f.capture("Task", Some(A)).is_err());
+        assert!(
+            publication::recover_dashboard_publication(&f.root, &f.dashboard)
+                .unwrap()
+                .recovered
+        );
         let retry = f.capture("Task", Some(A)).unwrap();
-        assert!(retry.already_captured && retry.projection_updated);
+        assert!(retry.already_captured && !retry.projection_updated);
         assert_eq!(fs::read(&f.source).unwrap(), source);
         assert_eq!(
             f.list()
@@ -722,7 +735,7 @@ mod tests {
         fs::write(&f.source, completed).unwrap();
         let retry = f.capture("Task", Some(A)).unwrap();
         assert!(retry.task.done && retry.already_captured);
-        let plan = archive::plan_archive(
+        let plan = archive::v2::plan_archive_v2(
             &f.root,
             &f.dashboard,
             f.root.join("archive.md"),
@@ -730,7 +743,7 @@ mod tests {
             &retry.task.source_revision,
         )
         .unwrap();
-        archive::commit_archive(&f.root, &f.dashboard, &plan).unwrap();
+        archive::v2::commit_archive_v2(&f.root, &f.dashboard, &plan).unwrap();
         let source = fs::read(&f.source).unwrap();
         assert!(
             f.capture("Task", Some(A))

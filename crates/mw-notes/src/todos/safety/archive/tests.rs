@@ -549,6 +549,7 @@ fn recovery_rechecks_observations_after_inspection_before_any_mutation() {
 fn pending_legacy_and_layout_edits_block_plan_and_recovery() {
     for edit in ["pending", "legacy", "layout"] {
         let f = Fixture::new("- [x] Done\n- [ ] Keep\n");
+        fs::write(&f.dashboard, format!("{HEADER}\n")).unwrap();
         project(&f.root, &f.dashboard, false, false).unwrap();
         let p = f.plan(1);
         let clean_dashboard = fs::read(&f.dashboard).unwrap();
@@ -640,6 +641,7 @@ fn managed_archive_created_or_changed_and_clean_dashboard_revision_changes_are_s
     for edit in ["created", "changed", "dashboard"] {
         let f = Fixture::new("- [x] Done\n- [ ] Keep\n");
         if edit == "dashboard" {
+            fs::write(&f.dashboard, format!("{HEADER}\n")).unwrap();
             project(&f.root, &f.dashboard, false, false).unwrap();
         }
         let other = Fixture::new("- [x] Other\n- [x] Another\n");
