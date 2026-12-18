@@ -82,6 +82,16 @@ with `make install INSTALL_DIR="/your/dev/bin"` (an environment `INSTALL_DIR` is
 honored). These commands do not add the development directory to `PATH`; use the
 full binary path to select it explicitly.
 
+### Homebrew tap transition
+
+The canonical tap is `Noswad123/arcana` (`homebrew-arcana` on GitHub).
+New installations can use
+`brew install --HEAD Noswad123/arcana/mw` for upstream `main`.
+Existing users of `Noswad123/jamal-arcana` must follow the tap's rename procedure
+before adding the destination tap; pre-tapping it can prevent automatic migration.
+The repository rename does not migrate installed packages by itself.
+The current Homebrew formula builds Rust, not the legacy Go CLI.
+
 ### Legacy Go install
 
 The Go CLI is not a compatible fallback for migrated task sources. Its local
@@ -95,14 +105,7 @@ This defaults to `~/.local/libexec/arcana-dev/mw-legacy/bin/mw`; explicit `PREFI
 and `INSTALL_DIR` overrides remain supported. The commands below are legacy Go
 installation options, not instructions for installing the current Rust CLI.
 
-Install with Homebrew:
-
-```bash
-brew tap Noswad123/jamal-arcana
-brew install Noswad123/jamal-arcana/mw
-```
-
-Or install from source with:
+Install the legacy Go CLI from source with:
 
 ```bash
 go install github.com/Noswad123/mind-weaver/cmd/mw@latest

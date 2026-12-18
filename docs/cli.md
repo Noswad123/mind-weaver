@@ -854,14 +854,19 @@ The legacy local installer, `make -C legacy/go build install`, defaults to
 `INSTALL_DIR` overrides still supported. It does not replace the Rust development
 binary by default.
 
-Legacy Homebrew installation:
+The historical Homebrew tap was `Noswad123/jamal-arcana`. The canonical identity
+is `Noswad123/arcana` (`homebrew-arcana` on GitHub). **New installations** can use:
 
 ```bash
-brew tap Noswad123/jamal-arcana
-brew install Noswad123/jamal-arcana/mw
+brew install --HEAD Noswad123/arcana/mw
 ```
 
-From source:
+Existing installations must follow the tap's rename procedure first; do not
+pre-tap the destination, rewrite the old installed remote, or edit receipts.
+HEAD follows pushed upstream `main`, not local-only changes. This formula builds
+the Rust CLI; the rename does not provide a legacy Go Homebrew package.
+
+The legacy Go source installation is:
 
 ```bash
 go install github.com/Noswad123/mind-weaver/cmd/mw@latest
