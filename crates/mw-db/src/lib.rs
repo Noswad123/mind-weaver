@@ -12,6 +12,8 @@ use rusqlite::{Connection, params};
 
 mod ids;
 pub use ids::{IdCandidate, IdExactStatus, IdQueryResult, IdTarget};
+mod query;
+pub use query::{NoteQuery, QueryNoteRecord};
 
 const EMBEDDED_NOTE_SCHEMA: &str = include_str!("../schema.sql");
 const EMBEDDED_COMMAND_SCHEMA: &str = include_str!("../command-schema.sql");

@@ -299,13 +299,13 @@ enum QueryCommand {
     /// Query notes.
     Notes {
         /// Fetch a single note by DB id.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["uid", "search", "tags", "domain", "category", "status", "app", "limit", "offset"], value_parser = clap::value_parser!(i64).range(1..))]
         id: Option<i64>,
         /// Fetch a single note by registered uid.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["search", "tags", "domain", "category", "status", "app", "limit", "offset"])]
         uid: Option<String>,
         /// Output format: json|text.
-        #[arg(long, default_value = "json")]
+        #[arg(long, default_value = "json", value_parser = ["json", "text"], ignore_case = true)]
         format: String,
         /// Text view: pretty|commands.
         #[arg(long)]
@@ -319,14 +319,20 @@ enum QueryCommand {
         /// Filter notes by metadata domain.
         #[arg(long)]
         domain: Option<String>,
+        /// Match a frontmatter status exactly; repeat to match any supplied status.
+        #[arg(long)]
+        status: Vec<String>,
+        /// Match an apps list entry exactly; repeat to match any supplied app.
+        #[arg(long)]
+        app: Vec<String>,
         /// Filter glossary notes by category folder name.
         #[arg(long)]
         category: Option<String>,
         /// Max results when listing.
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(i64).range(1..))]
         limit: i64,
         /// Offset when listing.
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
         offset: i64,
     },
     /// List all note domains.
@@ -1306,6 +1312,8 @@ fn query_command(command: QueryCommand) -> Result<()> {
             search,
             tags,
             domain,
+            status,
+            app,
             category,
             limit,
             offset,
@@ -1317,6 +1325,8 @@ fn query_command(command: QueryCommand) -> Result<()> {
             search,
             tags,
             domain,
+            status,
+            app,
             category,
             limit,
             offset,
@@ -1557,6 +1567,8 @@ struct QueryNotesOptions {
     search: Option<String>,
     tags: Option<String>,
     domain: Option<String>,
+    status: Vec<String>,
+    app: Vec<String>,
     category: Option<String>,
     limit: i64,
     offset: i64,
@@ -1578,17 +1590,6 @@ struct QueryNoteResult<'a> {
 }
 
 fn query_notes_command(opts: QueryNotesOptions) -> Result<()> {
-    let cfg = config::load()?;
-    let db = mw_db::NoteDb::open(&cfg.db_path, Some(&cfg.notes_schema_path))?;
-
-    if let Some(search) = trim_non_empty(opts.search) {
-        return write_json(&db.search_notes_by_title(&search)?);
-    }
-
-    if let Some(tags) = trim_non_empty(opts.tags) {
-        return write_json(&db.list_notes_by_tags(&split_csv(&tags))?);
-    }
-
     let mut domain = trim_non_empty(opts.domain);
     let category = trim_non_empty(opts.category);
     if category.is_some() {
@@ -1603,29 +1604,90 @@ fn query_notes_command(opts: QueryNotesOptions) -> Result<()> {
         }
     }
 
-    if let Some(domain) = domain {
-        let mut notes = db.list_notes_by_domain(&domain)?;
-        if let Some(category) = category {
-            notes = filter_glossary_notes_by_category(notes, &category);
-        }
-        return write_json(&paginate_notes(notes, opts.limit, opts.offset));
+    if opts.id.is_none() && opts.uid.is_none() && opts.view.is_some() {
+        bail!("--view is only supported for single-note --uid/--id lookups");
     }
-
-    if let Some(uid) = trim_non_empty(opts.uid) {
-        let Some(note) = db.get_note_by_uid(&uid)? else {
+    if opts.uid.as_ref().is_some_and(|uid| uid.trim().is_empty()) {
+        bail!("--uid must not be empty");
+    }
+    let mut metadata = Vec::new();
+    for (key, values, list) in [("status", opts.status, false), ("apps", opts.app, true)] {
+        if values.iter().any(|value| value.trim().is_empty()) {
+            bail!("{key} filter values must not be empty");
+        }
+        if !values.is_empty() {
+            metadata.push(if list {
+                mw_notes::query::MetadataPredicate::ListContainsAny {
+                    key: key.into(),
+                    values,
+                }
+            } else {
+                mw_notes::query::MetadataPredicate::ScalarIn {
+                    key: key.into(),
+                    values,
+                }
+            });
+        }
+    }
+    let tags = opts.tags.map(|tags| split_csv(&tags));
+    if tags.as_ref().is_some_and(Vec::is_empty) {
+        bail!("--tags must contain at least one tag");
+    }
+    let cfg = config::load()?;
+    let db = mw_db::NoteDb::open_read_only(&cfg.db_path)?;
+    if let Some(uid) = opts.uid {
+        let uid = uid.trim();
+        let Some(note) = db.get_note_by_uid(uid)? else {
             bail!("No note registered with uid: {uid}");
         };
         return write_note(&note, &opts.format, opts.view.as_deref());
     }
 
-    if let Some(id) = opts.id.filter(|id| *id != 0) {
+    if let Some(id) = opts.id {
         let Some(note) = db.get_note_by_id(id)? else {
             bail!("No note found with id: {id}");
         };
         return write_note(&note, &opts.format, opts.view.as_deref());
     }
 
-    write_json(&db.list_notes(opts.limit, opts.offset)?)
+    let notes = db.query_notes(&mw_db::NoteQuery {
+        domain,
+        title_contains: trim_non_empty(opts.search),
+        tags_any: tags.unwrap_or_default(),
+        category,
+        metadata,
+        limit: opts.limit,
+        offset: opts.offset,
+    })?;
+    if opts.format.eq_ignore_ascii_case("text") {
+        println!("ID\tSTATUS\tAPPS\tTITLE\tPATH");
+        for result in notes {
+            let note = result.note;
+            let id = if note.uid.is_empty() {
+                note.id.to_string()
+            } else {
+                note.uid
+            };
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                table_cell(&id),
+                table_cell(result.status.as_deref().unwrap_or("-")),
+                table_cell(&result.apps.join(",")),
+                table_cell(&note.title),
+                table_cell(&note.path)
+            );
+        }
+        Ok(())
+    } else {
+        write_json(&notes)
+    }
+}
+
+fn table_cell(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn write_note(note: &mw_db::NoteRecord, format: &str, view: Option<&str>) -> Result<()> {
@@ -1842,55 +1904,6 @@ fn split_csv(value: &str) -> Vec<String> {
 
 fn split_repeated_csv(values: Vec<String>) -> Vec<String> {
     values.iter().flat_map(|value| split_csv(value)).collect()
-}
-
-fn filter_glossary_notes_by_category(
-    notes: Vec<mw_db::NoteRecord>,
-    wanted_category: &str,
-) -> Vec<mw_db::NoteRecord> {
-    let wanted_category = wanted_category.trim();
-    if wanted_category.is_empty() {
-        return notes;
-    }
-    notes
-        .into_iter()
-        .filter(|note| {
-            glossary_category_from_path(&note.path)
-                .is_some_and(|category| category.eq_ignore_ascii_case(wanted_category))
-        })
-        .collect()
-}
-
-fn glossary_category_from_path(note_path: &str) -> Option<String> {
-    let normalized = note_path.trim().replace('\\', "/");
-    let parent = normalized.rsplit_once('/')?.0;
-    if parent.is_empty() || parent == "." || parent == "/" {
-        return None;
-    }
-    let category = parent.rsplit('/').next()?.trim();
-    if category.is_empty() || category == "." || category == "/" {
-        None
-    } else {
-        Some(category.to_string())
-    }
-}
-
-fn paginate_notes(
-    notes: Vec<mw_db::NoteRecord>,
-    limit: i64,
-    offset: i64,
-) -> Vec<mw_db::NoteRecord> {
-    let offset = offset.max(0) as usize;
-    if offset >= notes.len() {
-        return Vec::new();
-    }
-    let limit = if limit <= 0 {
-        notes.len()
-    } else {
-        limit as usize
-    };
-    let end = (offset + limit).min(notes.len());
-    notes.into_iter().skip(offset).take(end - offset).collect()
 }
 
 fn notes_command(command: NotesCommand) -> Result<()> {

@@ -124,7 +124,7 @@ pub fn validate_meta_id(content: &str, desired_id: &str) -> (bool, String) {
     }
 }
 
-fn frontmatter_block_strict(content: &str) -> Option<String> {
+pub(crate) fn frontmatter_block_strict(content: &str) -> Option<String> {
     let re = Regex::new(r"(?s)^---\s*\n(.*?)\n---").expect("valid frontmatter regex");
     re.captures(content)
         .and_then(|captures| captures.get(1).map(|m| m.as_str().to_string()))
@@ -142,6 +142,19 @@ fn frontmatter_block_lenient_with_span(content: &str) -> Option<(usize, usize, S
 }
 
 fn parse_yaml_key_value(line: &str) -> Option<(String, String)> {
+    let (key, raw_value) = parse_yaml_key_raw_value(line)?;
+    let value = if let Some(rest) = raw_value.strip_prefix('"') {
+        rest.split_once('"').map(|(v, _)| v.to_string())?
+    } else if let Some(rest) = raw_value.strip_prefix('\'') {
+        rest.split_once('\'').map(|(v, _)| v.to_string())?
+    } else {
+        strip_yaml_comment(raw_value).to_string()
+    };
+
+    Some((key.to_string(), value.trim().to_string()))
+}
+
+pub(crate) fn parse_yaml_key_raw_value(line: &str) -> Option<(&str, &str)> {
     let (key, raw_value) = line.split_once(':')?;
     let key = key.trim();
     if key.is_empty()
@@ -152,21 +165,14 @@ fn parse_yaml_key_value(line: &str) -> Option<(String, String)> {
         return None;
     }
 
-    let raw_value = raw_value.trim_start();
-    let value = if let Some(rest) = raw_value.strip_prefix('"') {
-        rest.split_once('"').map(|(v, _)| v.to_string())?
-    } else if let Some(rest) = raw_value.strip_prefix('\'') {
-        rest.split_once('\'').map(|(v, _)| v.to_string())?
-    } else {
-        raw_value
-            .split_once('#')
-            .map(|(v, _)| v)
-            .unwrap_or(raw_value)
-            .trim()
-            .to_string()
-    };
+    Some((key, raw_value.trim_start()))
+}
 
-    Some((key.to_string(), value.trim().to_string()))
+pub(crate) fn strip_yaml_comment(value: &str) -> &str {
+    value
+        .split_once('#')
+        .map_or(value, |(value, _)| value)
+        .trim()
 }
 
 fn split_csv_loose(value: &str) -> Vec<String> {

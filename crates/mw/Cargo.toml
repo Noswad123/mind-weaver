@@ -19,3 +19,6 @@ mw-notes = { path = "../mw-notes" }
 mw-tui = { path = "../mw-tui" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

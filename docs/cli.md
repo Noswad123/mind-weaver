@@ -913,6 +913,83 @@ mw query domains
 
 Projection commands use `--scope` for domain intersections.
 
+### Overview
+
+The Rust implementation in this checkout makes `mw query notes` listing filters
+composable. These examples require a build containing this feature; an existing
+`mw` on `PATH` may be older. Changing the checkout does not replace an installed binary.
+This remains a generic notes query, not a ticket-specific CLI or scheduler.
+
+### API / Interfaces
+
+All supplied listing filter groups compose with **AND**:
+
+| Option | Matching rule |
+| --- | --- |
+| `--domain DOMAIN` | Note domain membership. |
+| `--status VALUE` (repeatable) | Exact scalar `status`; repeated values are OR. |
+| `--app SLUG` (repeatable) | Membership in the `apps` inline list; repeated values are OR. |
+| `--search TEXT` | Case-insensitive literal substring of the title, not body search. |
+| `--tags TAG1,TAG2` | Existing comma-separated any-tag match (OR within the list). |
+| `--category NAME` | Glossary category derived from the immediate parent folder. |
+
+For example, domain AND (status A OR status B) AND (app X OR app Y) AND
+title substring AND any requested tag must all match when supplied together.
+`--category` implies `--domain glossary` if no domain is supplied. An incompatible
+explicit domain is an error, even when `--search` is also supplied.
+
+Listing defaults to `--limit 50 --offset 0`, ordered by `updated_at DESC, id DESC`.
+Limits must be positive, offsets nonnegative, and an explicit tag list must contain
+at least one tag. `--view` is reserved for single-note lookups.
+JSON remains an array with the existing PascalCase listing fields, adding
+`Status` (nullable scalar status) and `Apps` (list). `--format text` renders a table
+with columns `ID STATUS APPS TITLE PATH`.
+
+Single-note `--uid UID` or `--id ID` lookup is separate from listing. Neither may
+combine with the other identity option, any listing filter above, or explicitly
+supplied `--limit` / `--offset` (even their default values). Existing single-note
+JSON and text output, including `--view pretty|commands`, is preserved.
+
+### Data Flow
+
+The query reads the existing notes index read-only, applies **all predicates
+before pagination**, orders the matching notes, then returns the requested page.
+It does not create an index or directories, apply schema/migrations, or run an
+ingest, register, seal, or refresh pipeline. A missing or incompatible index is
+an error, not permission to initialize it implicitly. Indexed metadata/content
+may be stale relative to saved Markdown or unsaved buffers; refresh is a separate,
+explicitly requested operation.
+
+### Edge Cases
+
+- `--search` treats `%` and `_` literally, not as SQL wildcards. It does not bypass
+  other filters or category/domain compatibility checks.
+- Status values are queried as stored: there is no implicit normalization or
+  migration of historical values such as `backlog` to `needs-refinement`.
+- `status` is a scalar and `apps` is inline-list membership, not an arbitrary
+  YAML query language. Query support does not imply schema enum validation.
+- Read-only index access does not promise absence of SQLite WAL sidecar/locking
+  activity; see [Indexed ID Queries](#indexed-id-queries).
+
+### Example usage
+
+```sh
+# Either status, either app; all other groups must also match.
+mw query notes --domain ticket --status needs-refinement --status ready --app mind-weaver --app darkness --search contract --tags planning,cli --limit 20 --offset 0 --format text
+# Category implies glossary and still composes with title search.
+mw query notes --category ai --search agent
+# Historical status remains queryable without rewriting notes.
+mw query notes --domain ticket --status backlog
+# Single-note lookup retains its existing output contract; no listing options.
+mw query notes --uid ARC-0001 --format text --view pretty
+```
+
+### Related files
+
+- [Rust CLI options, dispatch, and single-note rendering](../crates/mw/src/main.rs)
+- [Indexed note records and database queries](../crates/mw-db/src/lib.rs)
+- [Ticket note conventions and validation limits](#ticket-notes)
+
 ## Querying projections
 
 Projections are structured views extracted from markdown notes into SQLite and
@@ -1034,8 +1111,11 @@ remain immutable and globally unique across notes. `ARC-0001` is a recommended
 convention, not a restricted ID format.
 
 Required metadata is `id`, `domains` (including `ticket`), `status`, and `apps`.
-Use an inline list of stable app slugs for `apps`. Status convention is `backlog`,
-`ready`, `in-progress`, `blocked`, `done`, or `cancelled`.
+Use an inline list of stable app slugs for `apps`. The canonical guide convention
+is `needs-refinement`, `ready`, `in-progress`, `blocked`, `done`, or `cancelled`.
+Historical values such as `backlog` remain valid query targets as stored; do not
+implicitly normalize or rewrite them. The embedded schema may still describe
+the older convention; these conventions are not enforced status enums.
 
 Optional metadata is `depends_on`, `parent`, `kind`, `tags`, `aliases`, and `source`.
 Use `depends_on: []` by default; otherwise list ticket IDs inline for **hard
@@ -1046,7 +1126,7 @@ a dependency. Kind convention is `outcome`, `change`, `bug`, or `research`.
 ---
 id: ARC-0001
 domains: [ticket]
-status: backlog
+status: needs-refinement
 apps: [mind-weaver, darkness]
 depends_on: []
 kind: change

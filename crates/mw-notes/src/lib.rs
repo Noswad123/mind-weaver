@@ -4,6 +4,7 @@ pub mod format;
 pub mod links;
 pub mod metadata;
 pub mod parser;
+pub mod query;
 pub mod recipes;
 pub mod registry;
 pub mod todos;
