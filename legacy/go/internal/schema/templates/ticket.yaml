@@ -18,6 +18,7 @@ meta:
     - tags
     - aliases
     - source
+    - completed_at
   rules:
     domains_must_include: ticket
 
@@ -36,7 +37,8 @@ sections:
 notes:
   - "One Markdown note per ticket, separate from the task dashboard workflow."
   - "id is immutable and globally unique across notes; ARC-0001 is recommended, not a required format."
-  - "status convention: backlog, ready, in-progress, blocked, done, cancelled."
+  - "status convention: backlog, ready, in-progress, blocked, done, completed, closed, cancelled. Archival accepts done/completed/closed case-insensitively after trimming, preserves the original status, and does not implicitly archive cancelled work."
+  - "completed_at is optional explicit ISO YYYY-MM-DD completion metadata. Archival requires a real Gregorian date in years 0001..9999 and skips missing or invalid dates; ordinary validation does not enforce dates or stamp them automatically."
   - "apps is an inline list of stable app slugs, for example [mind-weaver, darkness]."
   - "depends_on is an optional inline list of ticket IDs for hard prerequisites only; use [] by default."
   - "parent is an optional single ticket ID for outcome containment, not a prerequisite."

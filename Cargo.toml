@@ -27,3 +27,4 @@ serde_yaml = "0.9"
 tempfile = "3.14"
 sha2 = "0.10.9"
 getrandom = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }

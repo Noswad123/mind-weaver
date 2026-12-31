@@ -333,6 +333,17 @@ MindWeaver supports multiple note shapes through domain schemas in
 - `ticket`: one note per cross-app planning ticket, separate from the `task`
   dashboard workflow. See [ticket conventions and validation limits](docs/cli.md#ticket-notes).
 
+Run **`mw tickets archive`** to archive all dated `done`, `completed`, or `closed`
+tickets, preserving identity and repairing supported incoming/outgoing links.
+Tickets are routed by their explicit `completed_at: YYYY-MM-DD` year; missing or
+invalid dates are reported as skips, never guessed. Already archived records stay
+put. The default destination root is `introspection/life-log`, configurable with
+`ticket_archive_root` or a one-off `--archive-root` option. Missing destination
+folders are created as needed. `--json` returns a summary instead of human output.
+Safety checks, backups, batching, and safe interruption resumption are internal;
+there are no public staging or recovery subcommands. See
+[ticket archival](docs/cli.md#ticket-archival) for limits and source-build selection.
+
 Domains can also be composed. Prefer structural domains for shape and scope
 domains only where they add useful distinction:
 

@@ -7,6 +7,7 @@ pub mod parser;
 pub mod query;
 pub mod recipes;
 pub mod registry;
+pub mod tickets;
 pub mod todos;
 
 pub use ast::{AstNode, find_heading, parse_ast, strip_frontmatter};

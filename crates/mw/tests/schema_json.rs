@@ -199,10 +199,27 @@ fn ticket_discovery_exposes_metadata_structure_and_conventions() {
             "kind",
             "tags",
             "aliases",
-            "source"
+            "source",
+            "completed_at"
         ])
     );
     assert_eq!(schema["meta"]["rules"]["domains_must_include"], "ticket");
+    assert!(schema["notes"].as_array().unwrap().iter().any(|note| {
+        note.as_str()
+            .unwrap()
+            .contains("completed_at is optional explicit ISO YYYY-MM-DD")
+    }));
+    let notes = schema["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(notes.contains("done/completed/closed"));
+    assert!(notes.contains("preserves the original status"));
+    assert!(notes.contains("skips missing or invalid dates"));
+    assert!(notes.contains("does not enforce dates or stamp them automatically"));
     assert_eq!(
         schema["sections"]["required_all"],
         json!([

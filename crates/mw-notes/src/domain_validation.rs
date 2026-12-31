@@ -996,6 +996,24 @@ Keep the first slice small.
     }
 
     #[test]
+    fn ticket_completion_metadata_is_optional_and_not_date_validated() {
+        for status in ["done", "completed", "closed", " DONE ", "custom-state"] {
+            for metadata in [
+                "",
+                "completed_at: 2000-02-29\n",
+                "completed_at: not-a-date\n",
+            ] {
+                let content = TICKET
+                    .replace("status: backlog", &format!("status: {status}"))
+                    .replace("depends_on: []\n", &format!("depends_on: []\n{metadata}"));
+                let result = validate_domain_notes("ticket", [("ticket.md", content)]).unwrap();
+                assert!(!result.has_errors);
+                assert!(result.violations.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn task_validation_rejects_old_sections_and_masks_examples() {
         for heading in ["Next", "Waiting", "Done", "Other"] {
             let result = task_index_result(&format!(

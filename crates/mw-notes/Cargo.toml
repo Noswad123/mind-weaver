@@ -14,3 +14,4 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 getrandom.workspace = true
 tempfile.workspace = true
+pulldown-cmark.workspace = true

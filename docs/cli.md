@@ -1123,6 +1123,10 @@ implicitly normalize or rewrite them. The embedded schema may still describe
 the older convention; these conventions are not enforced status enums.
 
 Optional metadata is `depends_on`, `parent`, `kind`, `tags`, `aliases`, and `source`.
+`completed_at` is also optional: an explicit ISO `YYYY-MM-DD` completion date.
+Archival accepts `done`, `completed`, or `closed` status and a real Gregorian date (years
+0001..9999). Ordinary ticket validation does not validate dates or statuses,
+require completion metadata, or stamp dates automatically.
 Use `depends_on: []` by default; otherwise list ticket IDs inline for **hard
 prerequisites only**. `parent` is a single ticket ID for outcome containment, not
 a dependency. Kind convention is `outcome`, `change`, `bug`, or `research`.
@@ -1184,8 +1188,8 @@ Schema discovery is configuration-free and read-only. The validation CLI scans
 the configured notes root for ID conflicts, but its domain-schema checks use
 DB-indexed note content, not a fresh Markdown read. Both domain checks and the
 generic query can be stale until an explicitly requested index refresh. There is
-no ticket CLI subcommand, projection, scheduler, visualization, or automatic
-status update from agent activity.
+no ticket completion CRUD, projection, scheduler, visualization, or automatic
+status update from agent activity. Archival is a separate explicit command.
 
 The existing Neovim commands `:MWSchemas`, `:MWSchema ticket`, and `:MWAddDomain ticket`
 can discover `ticket` through the engine schema endpoints; no editor changes are required.
@@ -1197,6 +1201,101 @@ after building, select its absolute `target/debug/mw` path in the editor's
 existing engine configuration. Restart or rediscover if the editor cached the
 old schema list. Adding a domain is not a ticket wizard: review required metadata,
 headings, and conventions in the note. Unsaved buffers are not CLI validation input.
+
+### Ticket archival
+
+Archive all eligible completed/closed ticket notes with one command:
+
+```sh
+mw tickets archive
+```
+
+No selectors, staged commands, review files, or confirmation step are required.
+Output is a short human-readable result. Optional variants are:
+
+```sh
+mw tickets archive --json
+mw tickets archive --archive-root history/work
+```
+
+Use a build containing this feature; an installed `mw` may be older. Build from
+the implementation checkout with `cargo build --locked -p mw` and select its binary
+explicitly if needed. These examples do not install or replace the current engine.
+
+#### Location and eligibility
+
+The default archive root is `introspection/life-log`, relative to `notes_dir`.
+Configure it once if your vault differs:
+
+```toml
+ticket_archive_root = "introspection/life-log"
+```
+
+A one-off `--archive-root` wins over `MW_TICKET_ARCHIVE_ROOT`, which wins over config
+or the default. Absolute paths, traversal and unsafe aliases are refused;
+`~` and shell variables are not expanded into machine-specific locations. Missing ordinary
+destination directories are safely created as part of archival.
+
+Selection includes ticket-domain notes with `done`, `completed`, or `closed`
+status, matched case-insensitively after trimming. Original metadata bytes and
+status spelling are preserved. Cancelled tickets are not implicitly included.
+Already archived `yYYYY/completed-tickets` records, under any root, are left alone;
+other closed notes within the Life Log root can still be archived.
+
+Each archived ticket needs an explicit ID, a real date-only
+`completed_at: YYYY-MM-DD` (years 0001..9999), and a nearest ancestor project
+`hub.md`. Missing/invalid dates, missing explicit IDs, structural sources, and
+mixed ticket/task notes are reported as skips. Dates are never inferred from file
+mtime, current time or timestamps. There is no automatic completion-date stamping.
+
+The destination is `<archive-root>/yYYYY/completed-tickets/<source-basename>`.
+Same-name files in different years are allowed; true destination collisions and
+identity/path/link ambiguity stop fresh archival without overwriting data.
+
+#### Links, navigation, and internal safeguards
+
+The engine repairs incoming live links and rebases outgoing relative links,
+including Markdown images, reference destinations, wiki/path links and root-custom
+links. Stable unambiguous UID references and metadata relationships remain unchanged.
+Labels, titles, anchors/query suffixes, line endings and unrelated authored bytes
+are preserved. Code, examples, comments and frontmatter are not rewritten. Unsupported
+affected syntax blocks the operation instead of silently breaking links.
+
+Project, year, collection and ticket hubs get reciprocal navigation without replacing
+authored sections or IDs. Evidence/assets stay in their projects. Daily task sources,
+dashboards and frozen todo ledgers retain their separate protection rules; this is
+not the todo ledger archive.
+
+All initially eligible work is preflighted internally before fresh note publication,
+then processed in checked batches of up to 32 until the full set is archived. This
+is an implementation bound, not a limit on the command's selected set. A no-op or
+date-only skip run creates no archive folders, locks or journals, except safe cleanup
+of an existing ticket-owned stale lock. Resource limits still fail closed.
+
+Backups and interruption handling are internal. Rerun the same command to resume
+verified unfinished work; conflicts stop before fresh work and identify what needs
+attention. Completed history is not replayed or treated as permission to delete a
+restored source. Unknown edits, corrupt state or ambiguous interrupted deletion
+may require resolving the reported filesystem conflict before rerunning. No public
+inspection/recovery command or private JSON input is needed.
+
+Use saved notes and a quiet/cooperating vault: publication is copy-first, originals
+are removed last, and arbitrary editors/watchers cannot be part of a globally atomic
+filesystem transaction. Some earlier batches may have completed before an unexpected
+later interruption; errors report that honestly. Internal backup data under
+`.mw/ticket-archive/` should stay private and out of version control. Transactional
+mutation currently requires Unix support. The journal and every output directory
+must share a filesystem; cross-filesystem layouts are rejected before note writes.
+Journal setup is published only after its initial evidence is complete. Output
+stages live in bounded private journal slots, so interrupted staging does not
+consume extra scanned-vault entries on every retry. Unknown files or malformed
+published journals still stop recovery rather than being silently discarded.
+
+`--json` returns summary metadata only: archived ticket paths/dates, skipped reasons,
+resumed-operation count, and whether an index refresh is needed. It never dumps
+note bodies or internal write images. Archival does not format notes, refresh
+SQLite, call providers/Hive, modify task projections, or manage services. The result
+reports index refresh requirements; the normal notes-index workflow remains separate.
 
 ## Validation modes
 

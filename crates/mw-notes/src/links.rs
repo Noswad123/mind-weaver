@@ -90,7 +90,7 @@ pub fn parse_links_with_context(content: &str, ctx: &ParseContext) -> Vec<Link> 
             link_type: LinkType::Internal,
             target: raw_target.clone(),
             label,
-            resolved_path: resolve_markdown_local_link_with_context(&raw_target, ctx),
+            resolved_path: resolve_local_path(split_once_any(&raw_target, ['#', '?']), ctx),
         });
     }
 
@@ -104,7 +104,7 @@ pub fn parse_links_with_context(content: &str, ctx: &ParseContext) -> Vec<Link> 
             .unwrap_or_default();
         let target = captures
             .get(3)
-            .map(|m| m.as_str().trim().to_string())
+            .map(|m| m.as_str().trim().trim_matches(['<', '>']).to_string())
             .unwrap_or_default();
         if target.is_empty() || target.starts_with('#') {
             continue;
@@ -148,12 +148,77 @@ pub fn resolve_markdown_local_link(raw_path: &str, source_path: &str) -> String 
 }
 
 pub fn resolve_markdown_local_link_with_context(raw_path: &str, ctx: &ParseContext) -> String {
-    let mut clean = raw_path.trim().trim_matches(['<', '>']).to_string();
-    clean = split_once_any(&clean, ['#', '?']).to_string();
+    let raw = raw_path.trim().trim_matches(['<', '>']);
+    // Split URI suffixes before decoding: encoded '#' and '?' are filename bytes.
+    let split = raw
+        .char_indices()
+        .find_map(|(i, c)| {
+            if !matches!(c, '#' | '?') {
+                return None;
+            }
+            let backslashes = raw.as_bytes()[..i]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            (backslashes % 2 == 0).then_some(i)
+        })
+        .unwrap_or(raw.len());
+    let Ok(clean) = decode_markdown_path(&raw[..split]) else {
+        return String::new();
+    };
+    if is_external_link_target(&clean) {
+        return String::new();
+    }
+    resolve_local_path(&clean, ctx)
+}
+
+pub(crate) fn decode_markdown_path(raw: &str) -> std::io::Result<String> {
+    let invalid = |reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason);
+    // CommonMark backslash escapes are removed before interpreting the URI.
+    let mut unescaped = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+            unescaped.push(bytes[i + 1]);
+            i += 2;
+        } else {
+            unescaped.push(bytes[i]);
+            i += 1;
+        }
+    }
+    // Decode exactly once: bytes produced by %25 are not fresh escapes.
+    let bytes = unescaped.as_slice();
+    let mut result = Vec::with_capacity(bytes.len());
+    i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let Some(pair) = bytes.get(i + 1..i + 3) else {
+                return Err(invalid("incomplete percent escape"));
+            };
+            let hex = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
+            let (Some(a), Some(b)) = (hex(pair[0]), hex(pair[1])) else {
+                return Err(invalid("invalid percent escape"));
+            };
+            result.push(a * 16 + b);
+            i += 3;
+        } else {
+            result.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if result.iter().any(|b| *b == 0 || *b == b'\n' || *b == b'\r') {
+        return Err(invalid("unsupported control byte in destination"));
+    }
+    String::from_utf8(result).map_err(|_| invalid("non-UTF-8 percent destination"))
+}
+
+fn resolve_local_path(clean: &str, ctx: &ParseContext) -> String {
     if clean.is_empty() {
         return String::new();
     }
-    clean = expand_home_path(&clean);
+    let clean = expand_home_path(clean);
 
     if Path::new(&clean).is_absolute() {
         if !ctx.notes_root_abs.is_empty() {
@@ -178,8 +243,15 @@ pub fn normalize_wiki_link_target(raw: &str) -> String {
 }
 
 pub fn is_external_link_target(target: &str) -> bool {
-    let lower = target.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    let target = target.trim().trim_matches(['<', '>']);
+    target.starts_with("//")
+        || target.split_once(':').is_some_and(|(prefix, _)| {
+            !prefix.is_empty()
+                && prefix.as_bytes()[0].is_ascii_alphabetic()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        })
 }
 
 fn capture_first(captures: &regex::Captures<'_>, indexes: &[usize]) -> String {
@@ -372,5 +444,78 @@ mod tests {
     fn resolves_custom_internal_links() {
         assert_eq!(resolve_internal_link("$foo/bar.md#part"), "foo/bar");
         assert_eq!(resolve_internal_link("foo/../bar.md?x=1"), "bar");
+    }
+
+    #[test]
+    fn markdown_decodes_once_without_changing_wiki_or_custom_paths() {
+        let links = parse_links(
+            "[space](ticket%20one.md) [unicode](%E9%9B%AA.md) [reserved](a%23b%3Fc.md?q=1#part) [literal](ticket%2520one.md) [[ticket%20one.md]] {:ticket%20one.md:}[custom]",
+            "project/hub.md",
+        );
+        assert_eq!(
+            links
+                .iter()
+                .map(|l| l.resolved_path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "ticket%20one",
+                "project/ticket%20one.md",
+                "project/ticket one.md",
+                "project/雪.md",
+                "project/a#b?c.md",
+                "project/ticket%20one.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn markdown_unescapes_before_exactly_one_percent_decode() {
+        for (raw, expected) in [
+            (r"a\%20b.png", "a b.png"),
+            (r"a\%2520b.png", "a%20b.png"),
+            ("a%2520b.png", "a%20b.png"),
+            ("a%5C%2520b.png", r"a\%20b.png"),
+        ] {
+            assert_eq!(decode_markdown_path(raw).unwrap(), expected, "{raw}");
+        }
+        let parsed = parse_links(
+            r"[Space](a\%20b.png) [Literal](a\%2520b.png)",
+            "project/hub.md",
+        );
+        assert_eq!(parsed[0].resolved_path, "project/a b.png");
+        assert_eq!(parsed[1].resolved_path, "project/a%20b.png");
+    }
+
+    #[test]
+    fn decoded_markdown_paths_keep_external_and_root_boundaries() {
+        let ctx = ParseContext {
+            source_rel_path: "project/hub.md".into(),
+            notes_root_abs: "/vault".into(),
+        };
+        for target in [
+            "%2Foutside/a.md",
+            "%2Fvault/%2E%2E/outside.md",
+            "%2F%2Fhost/a.md",
+            "https%3A%2F%2Fhost/a.md",
+            "bad%zz.md",
+            "bad%FF.md",
+            "bad%00.md",
+        ] {
+            assert_eq!(
+                resolve_markdown_local_link_with_context(target, &ctx),
+                "",
+                "{target}"
+            );
+        }
+        assert_eq!(
+            resolve_markdown_local_link_with_context("%2Fvault/ticket%20one.md", &ctx),
+            "ticket one.md"
+        );
+        for target in ["git+ssh://host/a.md", "data:text/plain,a", "//host/a.md"] {
+            assert_eq!(
+                parse_links(&format!("[x]({target})"), "hub.md")[0].link_type,
+                LinkType::External
+            );
+        }
     }
 }

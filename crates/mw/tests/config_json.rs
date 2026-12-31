@@ -29,9 +29,13 @@ impl Sandbox {
     }
 
     fn command(&self) -> Command {
+        self.command_args(&["config", "json"])
+    }
+
+    fn command_args(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mw"));
         command
-            .args(["config", "json"])
+            .args(args)
             .env_clear()
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg-config"))
@@ -219,4 +223,97 @@ fn token_command_is_neither_executed_nor_surfaced() {
         &sandbox.root.join("home/Notes/dashboard.md"),
     );
     assert!(!marker.exists());
+}
+
+#[test]
+fn archive_root_show_defaults_and_environment_override_remain_relative() {
+    let sandbox = Sandbox::new();
+    // Existing configs do not need migration or rewriting.
+    sandbox.config("notes_dir = notes\n");
+    for (override_root, expected) in [
+        (None, "introspection/life-log"),
+        (Some(" archive/closed "), "archive/closed"),
+        (Some("~/literal/$HOME"), "~/literal/$HOME"),
+    ] {
+        let mut command = sandbox.command_args(&["config", "show"]);
+        if let Some(root) = override_root {
+            command.env("MW_TICKET_ARCHIVE_ROOT", root);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains(&format!("ticket_archive_root = {}\n", json!(expected)))
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(sandbox.root.join("config/config.toml")).unwrap(),
+        "notes_dir = notes\n"
+    );
+    assert!(!sandbox.root.join("cwd/notes").exists());
+}
+
+#[test]
+fn archive_root_init_and_config_show_roundtrip_without_affecting_path_json() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.root.join("config/config.toml");
+    let output = sandbox
+        .command_args(&["init", "--config", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let initialized = fs::read_to_string(&path).unwrap();
+    assert!(initialized.contains("ticket_archive_root = \"introspection/life-log\"\n"));
+    let custom = initialized.replace(
+        "ticket_archive_root = \"introspection/life-log\"",
+        "ticket_archive_root = \"archive/finished\"",
+    );
+    fs::write(&path, &custom).unwrap();
+    let output = sandbox.command_args(&["config", "show"]).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim_end(),
+        custom.trim_end()
+    );
+    sandbox.assert_paths(
+        sandbox
+            .command()
+            .env("MW_TICKET_ARCHIVE_ROOT", "other/archive")
+            .output()
+            .unwrap(),
+        &sandbox.root.join("home/Notes"),
+        &sandbox.root.join("home/Notes/inbox.md"),
+        &sandbox.root.join("home/Notes/dashboard.md"),
+    );
+}
+
+#[test]
+fn archive_root_dotenv_fallback_follows_existing_config_loading_policy() {
+    let sandbox = Sandbox::new();
+    fs::write(
+        sandbox.root.join("cwd/.env"),
+        "MW_TICKET_ARCHIVE_ROOT=archive/dotenv\n",
+    )
+    .unwrap();
+    let output = sandbox.command_args(&["config", "show"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("ticket_archive_root = \"archive/dotenv\"")
+    );
+    sandbox.config("ticket_archive_root = archive/configured\n");
+    let output = sandbox.command_args(&["config", "show"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("ticket_archive_root = \"archive/configured\"")
+    );
 }

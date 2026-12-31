@@ -16,6 +16,7 @@ pub struct Config {
     pub commands_db_path: String,
     pub inbox_path: String,
     pub dashboard_path: String,
+    pub ticket_archive_root: String,
     pub notes_schema_path: String,
     pub commands_schema_path: String,
     pub hive_sync: HiveSyncConfig,
@@ -87,6 +88,7 @@ impl Default for Config {
             commands_db_path: join(&data_dir, "command.db"),
             inbox_path: join(&notes_dir, "inbox.md"),
             dashboard_path: join(&notes_dir, "dashboard.md"),
+            ticket_archive_root: "introspection/life-log".to_string(),
             notes_schema_path: EMBEDDED_SCHEMA_PATH.to_string(),
             commands_schema_path: EMBEDDED_COMMAND_SCHEMA_PATH.to_string(),
             hive_sync: HiveSyncConfig::default(),
@@ -236,6 +238,7 @@ db_path = {}\n\
 commands_db_path = {}\n\
 inbox_path = {}\n\
 dashboard_path = {}\n\
+ticket_archive_root = {}\n\
 \n\
 [hive_sync]\n\
 enabled = {}\n\
@@ -267,6 +270,7 @@ api_url = {}\n",
         quote(&collapse_home(&cfg.commands_db_path)),
         quote(&collapse_home(&cfg.inbox_path)),
         quote(&collapse_home(&cfg.dashboard_path)),
+        quote(&cfg.ticket_archive_root),
         cfg.hive_sync.enabled,
         quote(&cfg.hive_sync.endpoint),
         quote(&cfg.hive_sync.device_id),
@@ -417,6 +421,7 @@ fn parse_config(data: &[u8], cfg: &mut Config) -> Result<()> {
                     "commands_db_path" => cfg.commands_db_path = parsed,
                     "inbox_path" => cfg.inbox_path = parsed,
                     "dashboard_path" => cfg.dashboard_path = parsed,
+                    "ticket_archive_root" => cfg.ticket_archive_root = parsed,
                     "notes_schema_path" => cfg.notes_schema_path = parsed,
                     "commands_schema_path" => cfg.commands_schema_path = parsed,
                     _ => {}
@@ -511,6 +516,11 @@ fn apply_env_overrides(cfg: &mut Config, dotenv: &HashMap<String, String>) {
     set_string("INBOX_PATH", &mut cfg.inbox_path, dotenv);
     set_string("MW_INBOX_PATH", &mut cfg.inbox_path, dotenv);
     set_string("DASHBOARD_PATH", &mut cfg.dashboard_path, dotenv);
+    set_string(
+        "MW_TICKET_ARCHIVE_ROOT",
+        &mut cfg.ticket_archive_root,
+        dotenv,
+    );
     set_string("HIVE_SYNC_API_URL", &mut cfg.hive_sync.endpoint, dotenv);
     set_string("HIVE_SYNC_DEVICE_ID", &mut cfg.hive_sync.device_id, dotenv);
     set_string(
@@ -616,6 +626,8 @@ fn normalize(cfg: &mut Config) {
     cfg.commands_db_path = expand_path(&cfg.commands_db_path);
     cfg.inbox_path = expand_path(&cfg.inbox_path);
     cfg.dashboard_path = expand_path(&cfg.dashboard_path);
+    // This is notes-root-relative, not a machine path to expand.
+    cfg.ticket_archive_root = cfg.ticket_archive_root.trim().to_string();
     cfg.notes_schema_path = expand_path(&cfg.notes_schema_path);
     cfg.commands_schema_path = expand_path(&cfg.commands_schema_path);
     cfg.hive_sync.conflicts_dir = expand_path(&cfg.hive_sync.conflicts_dir);
@@ -897,7 +909,38 @@ url = "http://example.test"
         let cfg = Config::default();
         let formatted = format_config(&cfg);
         assert!(formatted.contains("notes_dir = "));
+        assert!(formatted.contains("ticket_archive_root = \"introspection/life-log\""));
         assert!(formatted.contains("[hive_sync]"));
         assert!(formatted.contains("[hive_pwa]"));
+    }
+
+    #[test]
+    fn archive_root_defaults_for_old_configs_and_roundtrips_without_expansion() {
+        let mut cfg = Config::default();
+        parse_config(b"notes_dir = \"~/Brain\"\n", &mut cfg).unwrap();
+        assert_eq!(cfg.ticket_archive_root, "introspection/life-log");
+        for root in ["archive/completed", "~/literal/$HOME", "quoted\"root"] {
+            cfg.ticket_archive_root = format!(" {root} ");
+            normalize(&mut cfg);
+            assert_eq!(cfg.ticket_archive_root, root);
+            let mut decoded = Config::default();
+            parse_config(format_config(&cfg).as_bytes(), &mut decoded).unwrap();
+            normalize(&mut decoded);
+            assert_eq!(decoded.ticket_archive_root, root);
+        }
+    }
+
+    #[test]
+    fn archive_root_uses_existing_environment_override_path() {
+        let mut cfg = Config::default();
+        let dotenv = HashMap::from([(
+            "MW_TICKET_ARCHIVE_ROOT".to_string(),
+            " archive/finished ".to_string(),
+        )]);
+        apply_env_overrides(&mut cfg, &dotenv);
+        normalize(&mut cfg);
+        let expected = env_non_empty("MW_TICKET_ARCHIVE_ROOT")
+            .unwrap_or_else(|| "archive/finished".to_string());
+        assert_eq!(cfg.ticket_archive_root, expected.trim());
     }
 }

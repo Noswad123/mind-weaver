@@ -12,6 +12,8 @@ use clap::{Parser, Subcommand};
 use mw_core::config::{self, CheckStatus, InitOptions};
 use mw_notes::ParseContext;
 
+mod tickets;
+
 #[derive(Debug, Parser)]
 #[command(name = "mw")]
 #[command(about = "MindWeaver Rust port", version)]
@@ -22,6 +24,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Archive completed tickets (separate from todo archival).
+    Tickets {
+        #[command(subcommand)]
+        command: tickets::TicketsCommand,
+    },
     /// Discover embedded domain schemas without loading configuration.
     Schema {
         #[command(subcommand)]
@@ -613,6 +620,7 @@ fn main() -> Result<()> {
         Command::Doctor => doctor_command(),
         Command::Config { command } => config_command(command),
         Command::Schema { command } => schema_command(command),
+        Command::Tickets { command } => tickets::run(command),
         Command::Db { command } => db_command(command),
         Command::Notes { command } => notes_command(command),
         Command::Get { id, search, tags } => notes_get_command(id, search, tags),
